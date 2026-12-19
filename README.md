@@ -16,7 +16,7 @@ Streamlit (original UI, still works), pytest.
 
 > Capture these two once the app is running (steps below) and commit them to `docs/screenshots/`.
 
-**1 · Verified findings + DOM evidence** — run the *Sneaky SaaS Free Trial HTML* sample; expand the top finding so the
+**1 · Verified findings + DOM evidence** — paste an HTML checkout page with pre-checked add-ons and tiny grey fine print (`tests/html_fixtures.py` has one you can copy); expand the top finding so the
 verbatim quote and the DOM chips (pre-checked box, WCAG contrast ratio, tiny font) are visible, with the pipeline stepper above.
 
 ![Verified findings with exact quotes and DOM evidence](docs/screenshots/verified-findings.png)
@@ -28,7 +28,7 @@ click *Approve & Generate Notice*, and capture the drafted notice with its Copy 
 
 <details><summary>How to capture them</summary>
 
-1. Start both servers (see Setup), open <http://localhost:5173>, choose the first sample, **Run Dark-Pattern Audit**.
+1. Start both servers (see Setup), open <http://localhost:5173>, paste (or **Upload file**) your own policy / checkout HTML, then **Run Dark-Pattern Audit**.
 2. Screenshot 1: after the stream finishes, expand the first finding card (and optionally the *DOM signals* panel).
 3. Screenshot 2: select findings → **Approve & Generate Notice**; scroll so the form result and notice are in frame.
 4. Save as `docs/screenshots/verified-findings.png` and `docs/screenshots/approval-and-notice.png`.
@@ -120,7 +120,9 @@ npm install
 npm run dev                                            # http://localhost:5173 (proxies /api → :8000)
 ```
 
-Open <http://localhost:5173>, pick a sample, paste a key (or set `GEMINI_API_KEY` on the server) and run the audit.
+Open <http://localhost:5173>, paste or upload a policy / checkout page and run the audit. By default the server's
+`GEMINI_API_KEY` is used; flip the **Custom Gemini API key** switch **On** to reveal a key field (kept in memory only, sent
+as `X-Gemini-Api-Key`, never persisted). Past audits appear in the collapsible **History** sidebar.
 The URL gains `?thread=<id>`; refreshing reloads the audit (and any pending approval) from the SQLite checkpoint.
 Production build: `npm run build`, serve `frontend/dist`, and set `VITE_API_BASE` (build time) + `CORS_ORIGINS` (API) if cross-origin.
 
@@ -152,10 +154,23 @@ streamlit run app.py
 | Method & path | Purpose |
 |---|---|
 | `GET /api/config` | Server capabilities: key present?, default + fallback model, models, action types, `max_repair_attempts` |
-| `GET /api/samples` | The 3 built-in sample payloads |
 | `POST /api/audit/stream` | Body `{text, model?}`. Streams SSE: `thread`, optional `notice` (long-input budgeting), `node` (per completed node, with `verified`/`rejected`/`repaired`/`retry_count`, and for Gemini nodes `model_used` / `fallback_used` / `retries`), `result` (full snapshot + `llm` usage metadata), then exactly one terminal event: `status` (`paused_for_approval` \| `completed`) **or** `error` (`message`, `kind` = `unavailable` \| `auth` \| `request` \| `timeout` \| …, `retryable`) |
 | `GET /api/audit/{thread_id}` | Snapshot (`aget_state`): survives refreshes; used to recover partial state after an error |
 | `POST /api/audit/{thread_id}/approve` | Body `{selected_ids, action_type, …}` or `{cancelled: true}`. Resumes with `Command(resume=…)`. If drafting previously failed (`next_nodes == ["action_drafter"]`) the same call **retries** it with the saved approval. `409` not awaiting approval, `422` bad ids, `502` LLM failure, `504` timeout |
+
+## Frontend features
+
+- **Clean input:** paste text/HTML or use **Upload file** (`.txt`, `.md`, `.html`, `.htm`, ≤ 2 MB). There are no built-in presets.
+- **Custom API key switch:** Off by default (the field is *unmounted*, nothing is sent and the server's key is used). On reveals the
+  key input; switching Off wipes the key from memory. The key is never written to localStorage or to SQLite checkpoints.
+- **History sidebar:** collapsible on desktop (icon rail), off-canvas drawer on mobile. Each entry shows a title / snippet,
+  timestamp, status, friction score + grade and a `fallback` tag when a fallback model answered. Click to reopen (live state via
+  `GET /api/audit/{thread_id}`, or the snapshot saved in this browser if the server no longer has the thread; approvals are
+  disabled for offline copies). ✕ deletes one entry, **Clear all** removes everything. History lives in this browser's
+  `localStorage` (max 30 entries, summaries + last snapshot; there is no server-side listing because the API has no user accounts).
+  Deleting a history entry does not delete the server checkpoint.
+- **Extending the sidebar:** append an entry to `SIDEBAR_SECTIONS` in `frontend/src/sidebar/registry.jsx`
+  (`{ id, label, icon, component, badge? }`); the sidebar renders navigation and content from that array.
 
 ## Reliability design
 
@@ -176,6 +191,9 @@ streamlit run app.py
    `RoutedLLM` builds this client per request from a `ContextVar`; the key lives only in the client closure.
    Which model answered, `fallback_used` and retry counts are tracked in a per-request `LLMUsage`, streamed via SSE and
    kept in a small in-memory store for `GET /api/audit/{thread_id}`; they are **never written to graph state or checkpoints**.
+   When the fallback model rescues a call, the backend logs (once per request) and exposes as metadata (`llm.fallback_message`
+   in the `result` / `status` events) exactly: `Rescued via fallback model: gemini-3.5-flash-lite (gemini-3.6-flash was
+   overloaded or timed out)` (model names are filled in dynamically). The React UI intentionally does not render it.
    The Streamlit UI keeps using the simpler `src.graph.GeminiClient`.
    **Input budgeting:** DOM / text signal extraction always runs in Python on the full input. The graph already sends Gemini
    sections of ≤12,000 characters; the whole-document citation-repair prompt is reduced to excerpts around the failed
@@ -183,8 +201,8 @@ streamlit run app.py
 4. **Streams can't hang silently.** The SSE generator always ends with `status` or `error` (exceptions, per-run timeout,
    recursion limits), sends `ping` keep-alives every 10s, and the browser aborts if no bytes arrive for 45s.
    Internal exception text is logged server-side, not sent to the browser.
-5. **Recovery & visibility.** If a fallback rescues a run the UI shows a subtle *"Rescued via fallback model"* badge
-   (plus per-step chips). If everything fails, a banner explains why (overloaded / bad key / timeout) with a **Retry audit**
+5. **Recovery & visibility.** Fallback rescues are a backend concern (logs + metadata; the History sidebar only carries a
+   small `fallback` tag per run). If everything fails, a banner explains why (overloaded / bad key / timeout) with a **Retry audit**
    button that keeps your pasted text; on any stream error or dropped connection the client first calls
    `GET /api/audit/{thread_id}` to keep the partial trace. A refresh mid-run shows an "interrupted" banner; a failed drafting step can be retried without
    re-approving.
@@ -200,7 +218,7 @@ pytest -q
 |---|---|
 | `tests/test_verifier_and_graph.py` | Quote verification, friction score, HTML signal extraction, graph transitions, HITL pause/resume |
 | `tests/test_reliability.py` | Repair cap, repaired / dropped / unresolved bookkeeping, repair-call failure, Gemini retry/backoff/fallback, no sampling params |
-| `tests/test_llm_resilience.py` | 503/504/429 retry + backoff, fallback, fail-fast on 400/401/403, hard timeouts, circuit breaker, input budgeting, SSE `model_used` / `fallback_used` metadata |
+| `tests/test_llm_resilience.py` | 503/504/429 retry + backoff, fallback (+ the backend-only rescue log message), fail-fast on 400/401/403, hard timeouts, circuit breaker, input budgeting, SSE `model_used` / `fallback_used` metadata |
 | `tests/test_api.py`, `tests/test_api_reliability.py` | SSE flow, error events, timeout, partial-state recovery, retrying a failed draft |
 
 ### Testing the citation-repair loop
@@ -223,9 +241,9 @@ To watch it live, run an audit and open **Rejected / repaired claims** in the da
 subtrap-auditor/
 ├── app.py                         # Streamlit dashboard (original UI)
 ├── backend/                       # FastAPI: main.py (lifespan, SSE, HITL), llm.py (retry/fallback), schemas.py
-├── frontend/                      # Vite + React + Tailwind (App, api.js, 4 components)
-├── src/                           # core engine: state, parser, verifier, graph, samples
-├── tests/                         # engine, reliability and API tests (offline)
+├── frontend/                      # Vite + React + Tailwind (App, api.js, history.js, components/, sidebar/)
+├── src/                           # core engine: state, parser, verifier, graph
+├── tests/                         # engine, reliability and API tests (offline); html_fixtures.py = test-only HTML/text fixtures
 ├── docs/screenshots/              # README images
 ├── requirements.txt, .env.example, .gitignore
 ```

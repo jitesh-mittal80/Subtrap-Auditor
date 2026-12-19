@@ -33,8 +33,6 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from src.graph import AVAILABLE_MODELS, DEFAULT_MODEL, LLMClient, LLMError, build_graph, make_config
-from src.parser import detect_html
-from src.samples import SAMPLES
 from src.state import ACTION_TYPES, MAX_RETRIES
 
 from .llm import (
@@ -53,7 +51,6 @@ from .schemas import (
     AuditRequest,
     AuditSnapshot,
     ConfigOut,
-    SampleOut,
 )
 
 load_dotenv()
@@ -306,10 +303,6 @@ def create_app(
             input_budget_chars=rt.doc_budget_chars,
         )
 
-    @app.get("/api/samples", response_model=list[SampleOut])
-    async def get_samples() -> list[SampleOut]:
-        return [SampleOut(name=n, kind="html" if detect_html(t) else "text", text=t) for n, t in SAMPLES.items()]
-
     @app.post("/api/audit/stream")
     async def stream_audit(
         body: AuditRequest,
@@ -368,6 +361,7 @@ def create_app(
                         "repaired": len(snap["repaired_findings"]),
                         "model_used": summary and summary.get("model_used"),
                         "fallback_used": bool(summary and summary.get("fallback_used")),
+                        "fallback_message": summary and summary.get("fallback_message"),  # backend metadata only
                     })
             except asyncio.CancelledError:
                 logger.info("Client disconnected; audit %s cancelled", thread_id)

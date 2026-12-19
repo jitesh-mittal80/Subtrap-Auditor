@@ -52,11 +52,10 @@ def read_sse(client, text):
     return events
 
 
-def test_samples_and_config(client):
-    samples = client.get("/api/samples").json()
-    assert [s["name"] for s in samples][0] == "Sneaky SaaS Free Trial HTML"
-    assert {s["kind"] for s in samples} == {"html", "text"}
-    assert client.get("/api/config").json()["action_types"]
+def test_config_and_no_builtin_samples(client):
+    cfg = client.get("/api/config").json()
+    assert cfg["action_types"] and cfg["default_model"] == "gemini-3.6-flash"
+    assert client.get("/api/samples").status_code == 404  # preset samples were removed
 
 
 def test_stream_pause_get_and_approve(client):

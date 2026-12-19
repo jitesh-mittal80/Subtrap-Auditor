@@ -1,6 +1,7 @@
 """Backend LLM resilience: error classification, capped retries + backoff, model fallback,
 fail-fast on auth/request errors, hard timeouts, input budgeting, and SSE model metadata."""
 import json
+import logging
 import sys
 import time
 from pathlib import Path
@@ -211,7 +212,7 @@ def test_long_document_is_excerpted_around_failed_quote():
 
 
 def test_long_document_without_parsable_quote_is_truncated_with_note():
-    new, note = budget_document_in_prompt("task\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
+    new, note = budget_document_in_prompt("msg\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
     assert note and "truncated" in note and new.count("a") == 12_000
 
 
@@ -328,3 +329,36 @@ def test_long_input_emits_notice_event(tmp_path, monkeypatch):
         with c.stream("POST", "/api/audit/stream", json={"text": big}, headers={"X-Gemini-Api-Key": "k"}) as r:
             body = "".join(r.iter_lines())
     assert "event:notice" in body.replace(" ", "") and "12,000" in body
+
+
+# ------------------------------------------------------------------ backend-only fallback notice
+
+EXACT_NOTICE = "Rescued via fallback model: gemini-3.5-flash-lite (gemini-3.6-flash was overloaded or timed out)"
+
+
+def test_fallback_rescue_message_is_logged_once_and_kept_in_metadata(caplog):
+    caplog.set_level(logging.WARNING, logger="subtrap.llm")
+    client, usage, _, _, _ = make_client({PRIMARY: [unavailable] * 6, FALLBACK: [OK, OK]})
+    client.structured(AuditPlan, "s", "u")
+    client.structured(AuditPlan, "s", "u")  # second rescued call: same request, not logged again
+    assert caplog.text.count(EXACT_NOTICE) == 1
+    s = usage.summary()
+    assert s["fallback_used"] and s["fallback_message"] == EXACT_NOTICE
+    assert s["notes"] == []  # never leaks into the user-visible notes
+
+
+def test_no_rescue_message_when_primary_answers(caplog):
+    caplog.set_level(logging.WARNING, logger="subtrap.llm")
+    client, usage, _, _, _ = make_client({PRIMARY: [OK]})
+    client.structured(AuditPlan, "s", "u")
+    assert "Rescued via fallback model" not in caplog.text and usage.summary()["fallback_message"] is None
+
+
+def test_sse_exposes_fallback_message_as_backend_metadata_only(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="subtrap.llm")
+    client, _ = api_client(tmp_path, lambda model: unavailable() if model == PRIMARY else None, monkeypatch)
+    with client as c:
+        events = stream(c)
+    assert next(e for n, e in events if n == "result")["llm"]["fallback_message"] == EXACT_NOTICE
+    assert events[-1][1]["fallback_message"] == EXACT_NOTICE
+    assert caplog.text.count(EXACT_NOTICE) == 1

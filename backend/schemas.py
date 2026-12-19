@@ -9,14 +9,6 @@ ModelId = Field(default=None, pattern=r"^[A-Za-z0-9._\-]{1,64}$", description="G
 AuditStatus = Literal["running", "paused_for_approval", "completed", "error"]
 
 
-class SampleOut(BaseModel):
-    """A built-in sample payload."""
-
-    name: str
-    kind: Literal["html", "text"]
-    text: str
-
-
 class ConfigOut(BaseModel):
     """Public server configuration (never includes secrets)."""
 

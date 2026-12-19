@@ -34,7 +34,6 @@ async function request(path, options = {}) {
 }
 
 export const getConfig = () => request("/api/config");
-export const getSamples = () => request("/api/samples");
 export const getAudit = (threadId) => request(`/api/audit/${threadId}`);
 
 export const approveAudit = (threadId, body, apiKey) =>

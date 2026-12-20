@@ -254,4 +254,4 @@ subtrap-auditor/
 - Fuzzy verification proves a quote *exists*, not that the model interpreted it correctly; the human gate covers that.
 - Inputs are capped at 120k characters. No user authentication — add it before exposing the API publicly.
 - If the browser disconnects mid-audit the server cancels the run; the thread is kept (partial trace) but must be re-run.
-- Drafted notices are AI-generated, not legal advice.
+- Drafted notices are AI-generated, not legal advice. '

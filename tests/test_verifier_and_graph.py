@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from langgraph.types import Command  # noqa: E402
 
@@ -28,7 +27,7 @@ from src.parser import (  # noqa: E402
     parse_html,
     split_sections,
 )
-from html_fixtures import CLEAN_ETHICAL_SAAS_TEXT, GYM_ROACH_MOTEL_TEXT, SNEAKY_SAAS_HTML  # noqa: E402
+from src.samples import CLEAN_ETHICAL_SAAS_TEXT, GYM_ROACH_MOTEL_TEXT, SNEAKY_SAAS_HTML  # noqa: E402
 from src.state import (  # noqa: E402
     AuditCheck,
     AuditPlan,
@@ -189,7 +188,7 @@ def test_detect_html_vs_text():
     assert not detect_html("if a < b and c > d then pay")
 
 
-def test_html_signals_on_trap_page_fixture():
+def test_html_signals_on_sneaky_sample():
     text, sig = parse_html(SNEAKY_SAAS_HTML)
     assert {c["name"] for c in sig.prechecked_checkboxes} == {"premium_support", "identity_shield"}
     assert any(h["name"] == "auto_upgrade_to_annual" and h["suspicious"] for h in sig.hidden_inputs)

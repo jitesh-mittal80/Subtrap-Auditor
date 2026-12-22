@@ -23,6 +23,7 @@ from src.graph import (
     get_sqlite_checkpointer,
     make_config,
 )
+from src.samples import SAMPLES
 from src.state import ACTION_TYPES
 
 load_dotenv()
@@ -86,6 +87,11 @@ def reset_thread() -> None:
         except Exception:  # older savers may lack delete_thread; the thread is orphaned harmlessly
             pass
     st.session_state.update(thread_id=None, trace=[], error=None)
+
+
+def _load_sample() -> None:
+    choice = st.session_state.get("sample_choice")
+    st.session_state["input_text"] = SAMPLES.get(choice, st.session_state.get("input_text", ""))
 
 
 def view_state(thread_id: str) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
@@ -293,6 +299,7 @@ def sidebar() -> tuple[str, str]:
         models.insert(0, default_model)
     model = st.sidebar.selectbox("Gemini model", models, index=models.index(default_model))
 
+    st.sidebar.selectbox("Sample payload", ["— paste your own —", *SAMPLES], key="sample_choice", on_change=_load_sample)
     if st.sidebar.button("🔄 Reset thread state"):
         reset_thread()
         st.rerun()
@@ -311,12 +318,12 @@ def main() -> None:
         "Paste Terms of Service, a pricing/checkout page, or raw HTML. A **LangGraph** agent plans an audit, "
         "investigates with **Gemini**, then a **deterministic verifier** rejects any quote that isn't really in your document."
     )
-    st.text_area("Policy text or HTML", key="input_text", height=260, placeholder="Paste Terms of Service, pricing / checkout text, or raw HTML here…")
+    st.text_area("Policy text or HTML", key="input_text", height=260, placeholder="Paste text/HTML here, or pick a sample in the sidebar…")
 
     if st.button("🔍 Run Dark-Pattern Audit", type="primary"):
         text = st.session_state.input_text
         if not text.strip():
-            st.warning("Paste some text or HTML first.")
+            st.warning("Paste some text or pick a sample first.")
         elif not api_key:
             st.error("Add a Gemini API key in the sidebar (or .env).")
         else:

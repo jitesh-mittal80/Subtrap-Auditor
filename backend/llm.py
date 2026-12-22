@@ -112,12 +112,6 @@ def _first_line(exc: BaseException, limit: int = 300) -> str:
     return (lines[0] if lines else type(exc).__name__)[:limit]
 
 
-def fallback_rescue_message(primary: str, fallback: str) -> str:
-    """Backend-only notice emitted (logged + ``llm.fallback_message`` metadata) when the fallback model rescues a call.
-    The frontend deliberately does not render it."""
-    return f"Rescued via fallback model: {fallback} ({primary} was overloaded or timed out)"
-
-
 def backoff_delay(retry_index: int, base: float = 1.0, rng: Callable[[], float] = random.random) -> float:
     """Delay before retry ``retry_index`` (0-based): ~1s, ~2s, ... plus up to +25% jitter."""
     return base * (2 ** retry_index) * (1 + 0.25 * rng())
@@ -137,15 +131,7 @@ class LLMUsage:
         self.failure: Optional[GeminiError] = None  # circuit breaker: set once a call has definitively failed
         self._calls: list[dict[str, Any]] = []
         self._notes: list[str] = []
-        self._fallback_logged = False
         self._lock = threading.Lock()
-
-    def claim_fallback_log(self) -> bool:
-        """True exactly once per request, so the rescue message is logged once, not once per call."""
-        with self._lock:
-            first = not self._fallback_logged
-            self._fallback_logged = True
-            return first
 
     def record(self, call: dict[str, Any]) -> None:
         with self._lock:
@@ -168,7 +154,6 @@ class LLMUsage:
             "fallback_model": self.fallback_model,
             "model_used": calls[-1]["model_used"] if calls else None,
             "fallback_used": any(c["fallback_used"] for c in calls),
-            "fallback_message": next((c["fallback_message"] for c in reversed(calls) if c.get("fallback_message")), None),
             "models_used": list(dict.fromkeys(c["model_used"] for c in calls)),
             "calls": len(calls),
             "retries": sum(c["retries"] for c in calls),
@@ -185,7 +170,6 @@ def merge_summaries(old: Optional[dict[str, Any]], new: Optional[dict[str, Any]]
         "fallback_model": old.get("fallback_model") or new.get("fallback_model"),
         "model_used": new.get("model_used") or old.get("model_used"),
         "fallback_used": bool(old.get("fallback_used") or new.get("fallback_used")),
-        "fallback_message": new.get("fallback_message") or old.get("fallback_message"),
         "models_used": list(dict.fromkeys([*old.get("models_used", []), *new.get("models_used", [])])),
         "calls": old.get("calls", 0) + new.get("calls", 0),
         "retries": old.get("retries", 0) + new.get("retries", 0),
@@ -419,14 +403,10 @@ class ResilientGeminiClient:
                         retries += 1
                         self._sleep(min(backoff_delay(attempt, rng=self._rng), max(0.0, remaining - 1)))
                     continue
-                rescue = fallback_rescue_message(self.model, model) if idx else None
-                if rescue and (usage is None or usage.claim_fallback_log()):
-                    logger.warning(rescue)
+                if idx:
+                    logger.warning("Primary model %s unavailable; answered by fallback %s", self.model, model)
                 if usage is not None:
-                    usage.record({
-                        "model_used": model, "fallback_used": idx > 0, "attempts": attempts,
-                        "retries": retries, "fallback_message": rescue,
-                    })
+                    usage.record({"model_used": model, "fallback_used": idx > 0, "attempts": attempts, "retries": retries})
                 return result
             if out_of_budget:
                 break

@@ -97,6 +97,11 @@ export default function PipelineStepper({ events, status, maxRetries = 2 }) {
                   <span className="font-semibold">{node.label}</span>
                   <code className="text-[11px] text-slate-400">{node.id}</code>
                   <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${ENGINE_STYLE[node.engine]}`}>{ENGINE_LABEL[node.engine]}</span>
+                  {latest?.fallback_used && (
+                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950 dark:text-sky-300" title="The primary model was overloaded; the fallback model answered">
+                      🛟 {latest.model_used}
+                    </span>
+                  )}
                   {node.id === "citation_repair" && runs.length > 0 && (
                     <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">↻ {runs.length}/{maxRetries}</span>
                   )}

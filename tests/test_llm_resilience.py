@@ -211,7 +211,7 @@ def test_long_document_is_excerpted_around_failed_quote():
 
 
 def test_long_document_without_parsable_quote_is_truncated_with_note():
-    new, note = budget_document_in_prompt("task\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
+    new, note = budget_document_in_prompt("msg\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
     assert note and "truncated" in note and new.count("a") == 12_000
 
 

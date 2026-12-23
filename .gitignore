@@ -27,3 +27,5 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+.pytest_tmp/

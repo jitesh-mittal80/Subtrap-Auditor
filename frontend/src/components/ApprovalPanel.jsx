@@ -1,6 +1,5 @@
 import React, { useState } from "react";
 import { approveAudit, getAudit } from "../api.js";
-
 const SEV_DOT = { High: "bg-red-500", Medium: "bg-amber-500", Low: "bg-yellow-400" };
 
 async function copyText(text) {
@@ -58,7 +57,7 @@ function NoticeCard({ notice }) {
 }
 
 /** Human-in-the-loop form (while paused) and the final drafted notice (once done). */
-export default function ApprovalPanel({ snapshot, apiKey, model, actionTypes, onResult, onRefresh }) {
+export default function ApprovalPanel({ snapshot, model, actionTypes, onResult, onRefresh }) {
   const pending = snapshot?.pending_approval;
   const verified = pending?.verified_findings || [];
   const [selected, setSelected] = useState(() => new Set(verified.filter((f) => f.severity === "High").map((f) => f.id)));
@@ -84,7 +83,7 @@ export default function ApprovalPanel({ snapshot, apiKey, model, actionTypes, on
       const body = cancelled
         ? { cancelled: true, selected_ids: [], model }
         : { cancelled: false, selected_ids: [...selected], action_type: action, sender_name: sender, company_name: company, model };
-      onResult(await approveAudit(snapshot.thread_id, body, apiKey));
+      onResult(await approveAudit(snapshot.thread_id, body));
     } catch (e) {
       setError(e.message || "Request failed");
       // The server may have saved the approval even though drafting failed: re-sync so a retry is offered.
@@ -104,11 +103,14 @@ export default function ApprovalPanel({ snapshot, apiKey, model, actionTypes, on
     try {
       const a = snapshot.approval || {};
       onResult(
-        await approveAudit(
-          snapshot.thread_id,
-          { cancelled: false, selected_ids: a.selected_ids || [], action_type: a.action_type, sender_name: a.sender_name || "", company_name: a.company_name || "", model },
-          apiKey
-        )
+        await approveAudit(snapshot.thread_id, {
+          cancelled: false,
+          selected_ids: a.selected_ids || [],
+          action_type: a.action_type,
+          sender_name: a.sender_name || "",
+          company_name: a.company_name || "",
+          model,
+        })
       );
     } catch (e) {
       setError(e.message || "Retry failed");

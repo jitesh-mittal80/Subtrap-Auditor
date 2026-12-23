@@ -3,14 +3,16 @@
 * Transient failures (503 UNAVAILABLE, 504 DEADLINE_EXCEEDED, 429 RESOURCE_EXHAUSTED,
   connection / timeout errors) are retried up to ``max_retries`` times (default 2) with
   short exponential backoff + jitter (~1s, ~2s).
-* If the primary model exhausts its retries, the same logic runs on the fallback model.
 * Non-transient errors (400 API_KEY_INVALID, 401, 403, malformed requests, ...) fail fast
   with a clear message and are never retried.
 * Every call has an explicit request timeout (default 30s) plus a hard wall-clock guard,
   so a stalled call becomes a retryable timeout instead of a hang.
-* Which model answered, whether the fallback was used and how many retries happened are
-  recorded in a per-request ``LLMUsage`` (a ContextVar), NEVER in graph state or checkpoints.
-  API keys live only in the client closure.
+* There is deliberately NO fallback model: when the configured primary model exhausts its
+  retries, the call fails with a retryable ``GeminiUnavailableError`` so the UI surfaces the
+  outage instead of silently answering with a different model.
+* Which model answered and how many retries happened are recorded in a per-request
+  ``LLMUsage`` (a ContextVar), NEVER in graph state or checkpoints. API keys live only in
+  the client closure.
 * ``budget_document_in_prompt`` keeps single prompts small (long documents are excerpted).
 
 Sampling parameters (temperature / top_p / top_k) are never sent to Gemini 3.x.
@@ -31,7 +33,6 @@ from pydantic import BaseModel
 
 from src.graph import (
     CHUNK_CHARS,
-    DEFAULT_FALLBACK_MODEL,
     MAX_INPUT_CHARS,
     EmptyResponseError,
     LLMError,
@@ -54,7 +55,7 @@ class GeminiError(LLMError):
 
 
 class GeminiUnavailableError(GeminiError):
-    """All models / retries exhausted on transient errors (503 / 504 / 429 / timeouts)."""
+    """The configured model exhausted its retries on transient errors (503 / 504 / 429 / timeouts)."""
 
     kind = "unavailable"
     retryable = True
@@ -125,9 +126,8 @@ def backoff_delay(retry_index: int, base: float = 1.0, rng: Callable[[], float] 
 class LLMUsage:
     """Thread-safe record of the Gemini calls made while serving ONE request."""
 
-    def __init__(self, primary_model: str, fallback_model: Optional[str]) -> None:
+    def __init__(self, primary_model: str) -> None:
         self.primary_model = primary_model
-        self.fallback_model = fallback_model
         self.failure: Optional[GeminiError] = None  # circuit breaker: set once a call has definitively failed
         self._calls: list[dict[str, Any]] = []
         self._notes: list[str] = []
@@ -151,9 +151,7 @@ class LLMUsage:
             calls, notes = list(self._calls), list(self._notes)
         return {
             "primary_model": self.primary_model,
-            "fallback_model": self.fallback_model,
             "model_used": calls[-1]["model_used"] if calls else None,
-            "fallback_used": any(c["fallback_used"] for c in calls),
             "models_used": list(dict.fromkeys(c["model_used"] for c in calls)),
             "calls": len(calls),
             "retries": sum(c["retries"] for c in calls),
@@ -167,9 +165,7 @@ def merge_summaries(old: Optional[dict[str, Any]], new: Optional[dict[str, Any]]
         return new or old
     return {
         "primary_model": old.get("primary_model") or new.get("primary_model"),
-        "fallback_model": old.get("fallback_model") or new.get("fallback_model"),
         "model_used": new.get("model_used") or old.get("model_used"),
-        "fallback_used": bool(old.get("fallback_used") or new.get("fallback_used")),
         "models_used": list(dict.fromkeys([*old.get("models_used", []), *new.get("models_used", [])])),
         "calls": old.get("calls", 0) + new.get("calls", 0),
         "retries": old.get("retries", 0) + new.get("retries", 0),
@@ -190,7 +186,6 @@ class LLMRuntime:
     max_retries: int
     budget_seconds: float
     doc_budget_chars: int
-    fallback_model: Optional[str]
 
 
 def llm_runtime_from_env() -> LLMRuntime:
@@ -200,7 +195,6 @@ def llm_runtime_from_env() -> LLMRuntime:
         max_retries=max(0, int(os.getenv("GEMINI_MAX_RETRIES", "2"))),
         budget_seconds=float(os.getenv("GEMINI_CALL_BUDGET_SECONDS", "200")),
         doc_budget_chars=int(os.getenv("LLM_DOC_BUDGET_CHARS", str(CHUNK_CHARS))),
-        fallback_model=os.getenv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL) or None,
     )
 
 
@@ -299,14 +293,13 @@ _EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 
 
 class ResilientGeminiClient:
-    """``LLMClient`` with capped retries, backoff, model fallback and hard timeouts."""
+    """``LLMClient`` with capped retries, backoff and hard timeouts on the configured model only."""
 
     def __init__(
         self,
         api_key: str,
         model: str,
         *,
-        fallback_model: Optional[str] = None,
         timeout: float = 30.0,
         max_retries: int = 2,
         budget_seconds: float = 200.0,
@@ -319,7 +312,6 @@ class ResilientGeminiClient:
         chat_factory: Optional[Callable[[str, float], Any]] = None,
     ) -> None:
         self.model = model
-        self.fallback_model = fallback_model if fallback_model and fallback_model != model else None
         self.timeout = timeout
         self.max_retries = max_retries
         self.budget_seconds = budget_seconds
@@ -374,48 +366,42 @@ class ResilientGeminiClient:
         if note and usage is not None:
             usage.add_note(note)
 
-        models = [self.model] + ([self.fallback_model] if self.fallback_model else [])
         started = self._clock()
         attempts = retries = 0
         last_exc: Optional[BaseException] = None
         out_of_budget = False
 
-        for idx, model in enumerate(models):
-            for attempt in range(self.max_retries + 1):
-                remaining = self.budget_seconds - (self._clock() - started)
-                if remaining <= 0.5:
-                    out_of_budget = True
-                    break
-                attempts += 1
-                try:
-                    result = self._invoke(model, schema, system, prompt, min(self.timeout, remaining))
-                except Exception as exc:
-                    kind = classify_error(exc)
-                    if kind != "transient":  # fail fast, no retry, no fallback
-                        err = self._fatal(kind, exc, model)
-                        if usage is not None:
-                            usage.failure = err
-                        raise err from exc
-                    last_exc = exc
-                    logger.warning("Transient Gemini error on %s (attempt %d/%d): %s",
-                                   model, attempt + 1, self.max_retries + 1, _first_line(exc))
-                    if attempt < self.max_retries:
-                        retries += 1
-                        self._sleep(min(backoff_delay(attempt, rng=self._rng), max(0.0, remaining - 1)))
-                    continue
-                if idx:
-                    logger.warning("Primary model %s unavailable; answered by fallback %s", self.model, model)
-                if usage is not None:
-                    usage.record({"model_used": model, "fallback_used": idx > 0, "attempts": attempts, "retries": retries})
-                return result
-            if out_of_budget:
+        for attempt in range(self.max_retries + 1):
+            remaining = self.budget_seconds - (self._clock() - started)
+            if remaining <= 0.5:
+                out_of_budget = True
                 break
+            attempts += 1
+            try:
+                result = self._invoke(self.model, schema, system, prompt, min(self.timeout, remaining))
+            except Exception as exc:
+                kind = classify_error(exc)
+                if kind != "transient":  # fail fast, no retry
+                    err = self._fatal(kind, exc, self.model)
+                    if usage is not None:
+                        usage.failure = err
+                    raise err from exc
+                last_exc = exc
+                logger.warning("Transient Gemini error on %s (attempt %d/%d): %s",
+                               self.model, attempt + 1, self.max_retries + 1, _first_line(exc))
+                if attempt < self.max_retries:
+                    retries += 1
+                    self._sleep(min(backoff_delay(attempt, rng=self._rng), max(0.0, remaining - 1)))
+                continue
+            if usage is not None:
+                usage.record({"model_used": self.model, "attempts": attempts, "retries": retries})
+            return result
 
         err = GeminiUnavailableError(
-            f"Gemini is temporarily overloaded or unreachable (tried {', '.join(models)}; "
-            f"up to {self.max_retries + 1} attempts each"
+            f"Gemini is temporarily overloaded or unreachable (model {self.model}; up to "
+            f"{self.max_retries + 1} attempts"
             f"{', call time budget reached' if out_of_budget else ''}). Last error: "
-            f"{_first_line(last_exc) if last_exc else 'unknown'}"
+            f"{_first_line(last_exc) if last_exc else 'unknown'}. No fallback model is used; retry shortly."
         )
         if usage is not None:
             usage.failure = err

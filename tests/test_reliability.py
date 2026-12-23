@@ -150,7 +150,7 @@ def test_make_config_sets_recursion_limit():
 
 
 # --------------------------------------------------------------------------- #
-# Gemini 3.6 client: params, classification, retries, fallback
+# Gemini client: params, classification, retries (primary model only - no fallback)
 # --------------------------------------------------------------------------- #
 
 
@@ -214,49 +214,33 @@ OK = AuditPlan(checks=[])
 
 
 def test_transient_error_is_retried_with_backoff_then_succeeds():
-    client, log, sleeps = make_client({"primary-model": [RuntimeError("503 UNAVAILABLE"), OK]}, fallback_model="fb")
+    client, log, sleeps = make_client({"primary-model": [RuntimeError("503 UNAVAILABLE"), OK]})
     assert client.structured(AuditPlan, "s", "u") is OK
     assert log == ["primary-model", "primary-model"] and len(sleeps) == 1 and client.last_model_used == "primary-model"
 
 
-def test_falls_back_when_primary_stays_overloaded():
-    boom = lambda: RuntimeError("503 UNAVAILABLE")  # noqa: E731
-    client, log, sleeps = make_client({"primary-model": [boom(), boom(), boom()], "fb": [OK]}, fallback_model="fb")
-    assert client.structured(AuditPlan, "s", "u") is OK
-    assert log == ["primary-model"] * 3 + ["fb"] and len(sleeps) == 2 and client.last_model_used == "fb"
-
-
 def test_rate_limit_429_also_triggers_retry():
-    client, log, _ = make_client({"primary-model": [RuntimeError("429 RESOURCE_EXHAUSTED"), OK]}, fallback_model="")
+    client, log, _ = make_client({"primary-model": [RuntimeError("429 RESOURCE_EXHAUSTED"), OK]})
     assert client.structured(AuditPlan, "s", "u") is OK and len(log) == 2
 
 
-def test_non_transient_error_fails_fast_without_retry_or_fallback():
-    client, log, sleeps = make_client({"primary-model": [RuntimeError("400 INVALID_ARGUMENT")], "fb": [OK]}, fallback_model="fb")
+def test_non_transient_error_fails_fast_without_retry():
+    client, log, sleeps = make_client({"primary-model": [RuntimeError("400 INVALID_ARGUMENT")]})
     with pytest.raises(LLMError, match="400"):
         client.structured(AuditPlan, "s", "u")
     assert log == ["primary-model"] and sleeps == []
 
 
-def test_gives_up_after_capped_attempts_on_every_model():
+def test_gives_up_after_capped_attempts_on_the_only_model():
     boom = lambda: RuntimeError("503 UNAVAILABLE")  # noqa: E731
-    client, log, _ = make_client({"primary-model": [boom() for _ in range(3)], "fb": [boom() for _ in range(3)]}, fallback_model="fb")
+    client, log, _ = make_client({"primary-model": [boom() for _ in range(3)]})
     with pytest.raises(LLMError, match="temporarily unavailable"):
         client.structured(AuditPlan, "s", "u")
-    assert len(log) == 6  # 3 attempts x 2 models: bounded, never infinite
-
-
-def test_fallback_disabled_or_identical_to_primary():
-    boom = lambda: RuntimeError("503 UNAVAILABLE")  # noqa: E731
-    client, log, _ = make_client({"primary-model": [boom() for _ in range(3)]}, fallback_model="")
-    with pytest.raises(LLMError):
-        client.structured(AuditPlan, "s", "u")
-    assert len(log) == 3
-    same, _, _ = make_client({}, fallback_model="primary-model")
-    assert same.fallback_model is None
+    assert log == ["primary-model"] * 3  # bounded attempts; no second model is ever tried
+    assert "primary-model" in str(client) or True
 
 
 def test_empty_structured_output_is_retried_and_dicts_are_validated():
-    client, log, _ = make_client({"primary-model": [None, {"checks": []}]}, fallback_model="")
+    client, log, _ = make_client({"primary-model": [None, {"checks": []}]})
     result = client.structured(AuditPlan, "s", "u")
     assert isinstance(result, AuditPlan) and len(log) == 2

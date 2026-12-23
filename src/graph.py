@@ -14,7 +14,6 @@ The LLM is injected through the tiny ``LLMClient`` protocol, so production uses
 ``GeminiClient`` (``langchain-google-genai``) while tests inject a scripted fake.
 """
 import logging
-import os
 import random
 import re
 import sqlite3
@@ -51,7 +50,6 @@ from .verifier import compute_friction_score, normalize_for_match, verify_findin
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.6-flash"
-DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 AVAILABLE_MODELS = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 MAX_INPUT_CHARS = 120_000
 CHUNK_CHARS = 12_000
@@ -120,11 +118,12 @@ def gemini_chat_kwargs(model: str, api_key: str, timeout: float = 90.0) -> dict[
 class GeminiClient:
     """``LLMClient`` backed by ``ChatGoogleGenerativeAI.with_structured_output``.
 
-    Resilience: each model gets ``max_attempts`` tries with short exponential
-    backoff on transient errors (503 / 429 / timeouts / empty output). If the
-    primary model stays unavailable, the call is repeated on ``fallback_model``
-    (env ``GEMINI_FALLBACK_MODEL``, default ``gemini-3.5-flash-lite``; set it to an
-    empty string to disable). Non-transient errors fail fast.
+    Resilience: the configured model gets ``max_attempts`` tries with short
+    exponential backoff on transient errors (503 / 429 / timeouts / empty
+    output). There is deliberately NO fallback model: if the configured model
+    stays unavailable, the call fails with a retryable ``LLMError`` so the UI
+    can surface it instead of silently switching models. Non-transient errors
+    fail fast.
     """
 
     def __init__(
@@ -132,7 +131,6 @@ class GeminiClient:
         api_key: str,
         model: str = DEFAULT_MODEL,
         *,
-        fallback_model: Optional[str] = None,
         max_attempts: int = 3,
         backoff_base: float = 1.0,
         timeout: float = 90.0,
@@ -141,10 +139,7 @@ class GeminiClient:
     ) -> None:
         if not api_key:
             raise LLMError("A Gemini API key is required.")
-        if fallback_model is None:
-            fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL)
         self.model = model
-        self.fallback_model = fallback_model if fallback_model and fallback_model != model else None
         self.max_attempts = max(1, max_attempts)
         self.backoff_base = backoff_base
         self.timeout = timeout
@@ -172,27 +167,23 @@ class GeminiClient:
         return result
 
     def structured(self, schema: Type[T], system: str, user: str) -> T:
-        models = [self.model] + ([self.fallback_model] if self.fallback_model else [])
         last_exc: Optional[BaseException] = None
-        for idx, model in enumerate(models):
-            for attempt in range(1, self.max_attempts + 1):
-                try:
-                    result = self._call(model, schema, system, user)
-                except Exception as exc:
-                    last_exc = exc
-                    if not is_transient_error(exc):
-                        raise LLMError(f"Gemini call failed ({model}): {exc}") from exc
-                    logger.warning("Transient Gemini error on %s (attempt %d/%d): %s", model, attempt, self.max_attempts, exc)
-                    if attempt < self.max_attempts:
-                        self._sleep(backoff_delay(attempt, self.backoff_base))
-                    continue
-                self.last_model_used = model
-                if idx:
-                    logger.warning("Primary model %s unavailable; answered by fallback %s", self.model, model)
-                return result
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                result = self._call(self.model, schema, system, user)
+            except Exception as exc:
+                last_exc = exc
+                if not is_transient_error(exc):
+                    raise LLMError(f"Gemini call failed ({self.model}): {exc}") from exc
+                logger.warning("Transient Gemini error on %s (attempt %d/%d): %s", self.model, attempt, self.max_attempts, exc)
+                if attempt < self.max_attempts:
+                    self._sleep(backoff_delay(attempt, self.backoff_base))
+                continue
+            self.last_model_used = self.model
+            return result
         raise LLMError(
-            f"Gemini is temporarily unavailable or rate-limited (tried {', '.join(models)}, "
-            f"{self.max_attempts} attempts each). Last error: {last_exc}"
+            f"Gemini is temporarily unavailable or rate-limited (tried {self.model}, "
+            f"{self.max_attempts} attempts). Last error: {last_exc}"
         ) from last_exc
 
 

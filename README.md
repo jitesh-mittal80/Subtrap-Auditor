@@ -12,7 +12,7 @@ to act on before the agent drafts a legally grounded notice.
 via `langchain-google-genai`, Pydantic v2, BeautifulSoup4, RapidFuzz, **FastAPI + SSE**, **React (Vite) + Tailwind CSS**,
 Streamlit (original UI, still works), pytest.
 
-## Screenshots
+<!-- ## Screenshots
 
 > Capture these two once the app is running (steps below) and commit them to `docs/screenshots/`.
 
@@ -32,7 +32,7 @@ click *Approve & Generate Notice*, and capture the drafted notice with its Copy 
 2. Screenshot 1: after the stream finishes, expand the first finding card (and optionally the *DOM signals* panel).
 3. Screenshot 2: select findings → **Approve & Generate Notice**; scroll so the form result and notice are in frame.
 4. Save as `docs/screenshots/verified-findings.png` and `docs/screenshots/approval-and-notice.png`.
-</details>
+</details> -->
 
 ## Architecture
 

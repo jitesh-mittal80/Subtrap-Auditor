@@ -1,7 +1,11 @@
-"""Three realistic demo payloads: a trap-laden HTML checkout, a roach-motel
-gym contract, and a clean, ethical SaaS policy (the control sample)."""
+"""Offline test documents (never exposed through the product API).
 
-SNEAKY_SAAS_HTML = """<!DOCTYPE html>
+These payloads exist only so the parser, DOM-signal extraction and graph tests
+have realistic HTML / plain-text inputs. They are deliberately not shipped as
+demo "samples" or audit categories in the application itself.
+"""
+
+TRAP_CHECKOUT_HTML = """<!DOCTYPE html>
 <html>
 <head>
 <title>StreamBoost Pro - Start Your Free Trial</title>
@@ -42,7 +46,7 @@ SNEAKY_SAAS_HTML = """<!DOCTYPE html>
 </html>
 """
 
-GYM_ROACH_MOTEL_TEXT = """IRONPEAK FITNESS - MEMBERSHIP AGREEMENT TERMS
+HIGH_FRICTION_TERMS_TEXT = """IRONPEAK FITNESS - MEMBERSHIP AGREEMENT TERMS
 
 1. Membership Term and Renewal
 Your membership begins on the Start Date and has an initial term of twelve (12) months. At the end of the initial term, your membership will automatically renew for successive twelve (12) month terms at the then-current rate, which IronPeak may increase at any time upon thirty (30) days' notice by posting to the member portal.
@@ -63,7 +67,7 @@ IronPeak may share your personal information, including check-in history, biomet
 YOU AGREE THAT ALL DISPUTES WILL BE RESOLVED SOLELY BY BINDING INDIVIDUAL ARBITRATION. YOU WAIVE YOUR RIGHT TO A JURY TRIAL AND TO PARTICIPATE IN ANY CLASS ACTION.
 """
 
-CLEAN_ETHICAL_SAAS_TEXT = """PAPERTRAIL NOTES - SUBSCRIPTION & PRIVACY POLICY
+TRANSPARENT_POLICY_TEXT = """PAPERTRAIL NOTES - SUBSCRIPTION & PRIVACY POLICY
 
 1. Free Trial
 Your 14-day free trial does not require a credit card. When the trial ends, your account moves to a free, read-only plan unless you choose to subscribe. We will never charge you automatically after a trial you started without payment details.
@@ -86,9 +90,3 @@ We do not sell your personal data and we do not share it with advertisers. You c
 7. Disputes
 If we cannot resolve a complaint together, you may bring it in the courts of your home jurisdiction. We do not require arbitration and we do not restrict class actions.
 """
-
-SAMPLES: dict[str, str] = {
-    "Sneaky SaaS Free Trial HTML": SNEAKY_SAAS_HTML,
-    "Gym Membership Roach Motel Terms": GYM_ROACH_MOTEL_TEXT,
-    "Clean Ethical SaaS Policy": CLEAN_ETHICAL_SAAS_TEXT,
-}

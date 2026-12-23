@@ -8,7 +8,14 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from fixtures import (  # noqa: E402
+    HIGH_FRICTION_TERMS_TEXT,
+    TRANSPARENT_POLICY_TEXT,
+    TRAP_CHECKOUT_HTML,
+)
 
 from langgraph.types import Command  # noqa: E402
 
@@ -27,7 +34,6 @@ from src.parser import (  # noqa: E402
     parse_html,
     split_sections,
 )
-from src.samples import CLEAN_ETHICAL_SAAS_TEXT, GYM_ROACH_MOTEL_TEXT, SNEAKY_SAAS_HTML  # noqa: E402
 from src.state import (  # noqa: E402
     AuditCheck,
     AuditPlan,
@@ -182,14 +188,14 @@ def test_grade_bands():
 
 
 def test_detect_html_vs_text():
-    assert detect_html(SNEAKY_SAAS_HTML)
+    assert detect_html(TRAP_CHECKOUT_HTML)
     assert detect_html("<div><p>Hello</p></div>")
-    assert not detect_html(GYM_ROACH_MOTEL_TEXT)
+    assert not detect_html(HIGH_FRICTION_TERMS_TEXT)
     assert not detect_html("if a < b and c > d then pay")
 
 
 def test_html_signals_on_sneaky_sample():
-    text, sig = parse_html(SNEAKY_SAAS_HTML)
+    text, sig = parse_html(TRAP_CHECKOUT_HTML)
     assert {c["name"] for c in sig.prechecked_checkboxes} == {"premium_support", "identity_shield"}
     assert any(h["name"] == "auto_upgrade_to_annual" and h["suspicious"] for h in sig.hidden_inputs)
     assert any("marketing partners" in h["text"] for h in sig.hidden_text)
@@ -219,13 +225,13 @@ def test_clean_html_has_no_flags():
 def test_normalize_and_sections_preserve_headers():
     text = normalize_text("  A   b \t c \r\n\r\n\r\n\r\nd  ")
     assert text == "A b c\n\nd"
-    secs = split_sections(normalize_text(GYM_ROACH_MOTEL_TEXT))
+    secs = split_sections(normalize_text(HIGH_FRICTION_TERMS_TEXT))
     titles = [s["title"] for s in secs]
     assert "3. Cancellation" in titles and "6. Dispute Resolution" in titles
 
 
 def test_chunking_respects_budget_and_keeps_content():
-    text = normalize_text(CLEAN_ETHICAL_SAAS_TEXT)
+    text = normalize_text(TRANSPARENT_POLICY_TEXT)
     secs = split_sections(text)
     chunks = chunk_sections(text, secs, max_chars=400)
     assert len(chunks) > 1 and all(len(c) <= 460 for c in chunks)
@@ -371,7 +377,7 @@ def test_html_input_flows_through_graph_with_dom_evidence(checkpointer):
                 dom_evidence="pre-checked checkbox premium_support", confidence=0.95)
     llm = FakeLLM({AuditPlan: [plan()], FindingsResult: [FindingsResult(findings=[f])]})
     graph = build_graph(llm, checkpointer)
-    config, _ = run_until_pause(graph, SNEAKY_SAAS_HTML)
+    config, _ = run_until_pause(graph, TRAP_CHECKOUT_HTML)
     values = graph.get_state(config).values
     assert values["is_html"] is True and values["dom_signals"]["prechecked_checkboxes"]
     assert values["verified_findings"][0]["dom_evidence"].startswith("pre-checked")

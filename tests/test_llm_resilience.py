@@ -1,5 +1,6 @@
-"""Backend LLM resilience: error classification, capped retries + backoff, model fallback,
-fail-fast on auth/request errors, hard timeouts, input budgeting, and SSE model metadata."""
+"""Backend LLM resilience: error classification, capped retries + backoff on the primary
+model, fail-fast on auth/request errors, hard timeouts, input budgeting, SSE metadata, and the
+guarantee that no fallback model is ever used."""
 import json
 import sys
 import time
@@ -7,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import helpers  # noqa: E402
 from backend.llm import (  # noqa: E402
     GeminiAuthError,
     GeminiRequestError,
@@ -23,11 +26,10 @@ from backend.llm import (  # noqa: E402
     input_notices,
     merge_summaries,
 )
-from backend.main import create_app  # noqa: E402
-from src.graph import LLMError  # noqa: E402
-from src.state import AuditCheck, AuditPlan, DraftedNotice, Finding, FindingsResult  # noqa: E402
+from src.graph import LLMError, gemini_chat_kwargs  # noqa: E402
+from src.state import AuditPlan  # noqa: E402
 
-PRIMARY, FALLBACK = "gemini-3.6-flash", "gemini-3.5-flash-lite"
+PRIMARY = "gemini-3.6-flash"
 OK = AuditPlan(checks=[])
 
 
@@ -61,9 +63,8 @@ class FakeChat:
 
 def make_client(behaviors, **kw):
     log, sleeps, timeouts = [], [], []
-    kw.setdefault("fallback_model", FALLBACK)
     kw.setdefault("rng", lambda: 0.0)  # exact backoff values
-    usage = LLMUsage(PRIMARY, kw["fallback_model"])
+    usage = LLMUsage(PRIMARY)
     client = ResilientGeminiClient(
         "secret-key", PRIMARY, usage=usage, sleep=sleeps.append,
         chat_factory=lambda m, t: FakeChat(m, behaviors, log, timeouts, t), **kw,
@@ -100,7 +101,7 @@ def test_backoff_is_about_1s_then_2s_with_small_jitter():
     assert 1.0 <= backoff_delay(0, rng=lambda: 1.0) <= 1.25 and 2.0 <= backoff_delay(1, rng=lambda: 1.0) <= 2.5
 
 
-# ------------------------------------------------------------------ retries & fallback
+# ------------------------------------------------------------------ retries (primary model only)
 
 
 def test_two_retries_then_success_on_primary():
@@ -108,7 +109,7 @@ def test_two_retries_then_success_on_primary():
     assert client.structured(AuditPlan, "s", "u") is OK
     assert log == [PRIMARY] * 3 and sleeps == [1.0, 2.0] and set(timeouts) == {30.0}
     s = usage.summary()
-    assert s["model_used"] == PRIMARY and s["fallback_used"] is False and s["retries"] == 2
+    assert s["model_used"] == PRIMARY and s["retries"] == 2 and s["models_used"] == [PRIMARY]
 
 
 def test_504_and_429_are_retried_too():
@@ -116,23 +117,16 @@ def test_504_and_429_are_retried_too():
     assert client.structured(AuditPlan, "s", "u") is OK and len(log) == 3
 
 
-def test_falls_back_after_primary_exhausts_retries_with_same_retry_logic():
-    client, usage, log, sleeps, _ = make_client({PRIMARY: [unavailable] * 3, FALLBACK: [unavailable, OK]})
-    assert client.structured(AuditPlan, "s", "u") is OK
-    assert log == [PRIMARY] * 3 + [FALLBACK] * 2 and sleeps == [1.0, 2.0, 1.0]
-    s = usage.summary()
-    assert s["model_used"] == FALLBACK and s["fallback_used"] is True and s["models_used"] == [FALLBACK] and s["retries"] == 3
-
-
-def test_everything_exhausted_raises_unavailable_with_bounded_attempts_and_trips_circuit():
-    client, usage, log, _, _ = make_client({PRIMARY: [unavailable] * 3, FALLBACK: [unavailable] * 3})
+def test_exhausted_retries_raise_unavailable_and_trip_circuit_without_fallback():
+    client, usage, log, _, _ = make_client({PRIMARY: [unavailable] * 3})
     with pytest.raises(GeminiUnavailableError) as ei:
         client.structured(AuditPlan, "s", "u")
-    assert len(log) == 6 and ei.value.kind == "unavailable" and ei.value.retryable
-    assert PRIMARY in str(ei.value) and FALLBACK in str(ei.value)
+    assert log == [PRIMARY] * 3  # only the primary model is ever called
+    assert ei.value.kind == "unavailable" and ei.value.retryable
+    assert PRIMARY in str(ei.value) and "No fallback model" in str(ei.value)
     with pytest.raises(GeminiUnavailableError):  # circuit breaker: no new calls in the same request
         client.structured(AuditPlan, "s", "u")
-    assert len(log) == 6
+    assert len(log) == 3 and usage.summary()["model_used"] is None
 
 
 @pytest.mark.parametrize("exc,err_cls,fragment", [
@@ -141,8 +135,8 @@ def test_everything_exhausted_raises_unavailable_with_bounded_attempts_and_trips
     (CodedError("Forbidden", 403), GeminiAuthError, "credentials"),
     (RuntimeError("400 INVALID_ARGUMENT: malformed request"), GeminiRequestError, "INVALID_ARGUMENT"),
 ])
-def test_non_transient_errors_fail_fast_without_retry_or_fallback(exc, err_cls, fragment):
-    client, usage, log, sleeps, _ = make_client({PRIMARY: [exc], FALLBACK: [OK]})
+def test_non_transient_errors_fail_fast_without_retry(exc, err_cls, fragment):
+    client, usage, log, sleeps, _ = make_client({PRIMARY: [exc]})
     with pytest.raises(err_cls, match=fragment) as ei:
         client.structured(AuditPlan, "s", "u")
     assert log == [PRIMARY] and sleeps == [] and not ei.value.retryable
@@ -161,24 +155,24 @@ def test_stalled_call_hits_hard_deadline_and_is_retried():
 
 def test_call_time_budget_stops_retrying():
     ticks = iter([0.0, 0.0, 999.0, 999.0, 999.0])
-    client, _, log, _, _ = make_client({PRIMARY: [unavailable] * 3, FALLBACK: [OK]}, budget_seconds=10.0, clock=lambda: next(ticks))
+    client, _, log, _, _ = make_client({PRIMARY: [unavailable] * 3}, budget_seconds=10.0, clock=lambda: next(ticks))
     with pytest.raises(GeminiUnavailableError, match="budget"):
         client.structured(AuditPlan, "s", "u")
     assert len(log) == 1
 
 
 def test_no_sampling_params_in_default_chat_kwargs():
-    from src.graph import gemini_chat_kwargs
     assert not {"temperature", "top_p", "top_k"} & set(gemini_chat_kwargs(PRIMARY, "k", 30.0))
     assert gemini_chat_kwargs(PRIMARY, "k", 30.0)["timeout"] == 30.0
 
 
 def test_merge_summaries():
-    a = {"primary_model": PRIMARY, "model_used": PRIMARY, "fallback_used": False, "models_used": [PRIMARY], "calls": 2, "retries": 1, "notes": []}
-    b = {"primary_model": PRIMARY, "model_used": FALLBACK, "fallback_used": True, "models_used": [FALLBACK], "calls": 1, "retries": 2, "notes": ["n"]}
+    a = {"primary_model": PRIMARY, "model_used": PRIMARY, "models_used": [PRIMARY], "calls": 2, "retries": 1, "notes": []}
+    b = {"primary_model": PRIMARY, "model_used": PRIMARY, "models_used": [PRIMARY], "calls": 1, "retries": 2, "notes": ["n"]}
     m = merge_summaries(a, b)
-    assert m["fallback_used"] and m["model_used"] == FALLBACK and m["calls"] == 3 and m["retries"] == 3
-    assert m["models_used"] == [PRIMARY, FALLBACK] and merge_summaries(None, b) == b
+    assert m["model_used"] == PRIMARY and m["calls"] == 3 and m["retries"] == 3
+    assert m["models_used"] == [PRIMARY] and merge_summaries(None, b) == b
+    assert "fallback_used" not in m and "fallback_model" not in m
 
 
 # ------------------------------------------------------------------ input budgeting
@@ -211,14 +205,11 @@ def test_long_document_is_excerpted_around_failed_quote():
 
 
 def test_long_document_without_parsable_quote_is_truncated_with_note():
-    new, note = budget_document_in_prompt("task\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
+    new, note = budget_document_in_prompt("msg\n<<<DOC\n" + "a" * 20_000 + "\nDOC>>>", 12_000)
     assert note and "truncated" in note and new.count("a") == 12_000
 
 
 # ------------------------------------------------------------------ SSE metadata end-to-end
-
-TEXT = "1. Cancellation\nYou must send a written request by certified mail at least 60 days before renewal."
-QUOTE = "You must send a written request by certified mail at least 60 days before renewal."
 
 
 class SchemaQueueChat:
@@ -238,93 +229,79 @@ class SchemaQueueChat:
 
 
 def scripted_queues():
-    return {
-        AuditPlan: [AuditPlan(checks=[AuditCheck(name=f"c{i}", focus="f", priority=i) for i in range(1, 5)])],
-        FindingsResult: [FindingsResult(findings=[Finding(
-            id="F1", category="Roach Motel", severity="High", title="Certified mail only",
-            explanation="Hard to cancel.", verbatim_quote=QUOTE, confidence=0.9)])],
-        DraftedNotice: [DraftedNotice(subject="Cancel", body="Please cancel.")],
-    }
+    return helpers.good_script()  # schema-keyed queues (AuditPlan / FindingsResult / DraftedNotice)
 
 
 def api_client(tmp_path, plan, monkeypatch):
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
-    monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")  # server-side key only
+    from backend.main import create_app
+
     log, queues = [], scripted_queues()
     app = create_app(
-        db_path=str(tmp_path / "api.sqlite"), sleep=lambda s: None,
+        db_path=str(tmp_path / "ckpt2.sqlite"),
+        db_url=helpers.sqlite_url(tmp_path / "rel2.sqlite"),
+        jwt_secret=helpers.JWT_SECRET,
+        sleep=lambda s: None,
         chat_factory=lambda m, t: SchemaQueueChat(m, plan, queues, log),
     )
-    return TestClient(app), log
+    client = TestClient(app)
+    return client, log
 
 
-def stream(client, key="test-key"):
-    events, name = [], None
-    with client.stream("POST", "/api/audit/stream", json={"text": TEXT}, headers={"X-Gemini-Api-Key": key}) as r:
-        assert r.status_code == 200
-        for line in r.iter_lines():
-            if line.startswith("event:"):
-                name = line.split(":", 1)[1].strip()
-            elif line.startswith("data:") and name:
-                events.append((name, json.loads(line.split(":", 1)[1])))
-    return events
+def stream(client, text=helpers.TEXT):
+    return helpers.read_sse(client, text=text)
 
 
-def test_primary_healthy_reports_no_fallback(tmp_path, monkeypatch):
+def test_healthy_primary_reports_model_used_only(tmp_path, monkeypatch):
     client, log = api_client(tmp_path, lambda model: None, monkeypatch)
     with client as c:
+        c.headers.update(helpers.auth_headers(c))
         events = stream(c)
     gem = [e for n, e in events if n == "node" and e["engine"] == "gemini"]
-    assert gem and all(e["model_used"] == PRIMARY and e["fallback_used"] is False for e in gem)
+    assert gem and all(e["model_used"] == PRIMARY and "fallback_used" not in e for e in gem)
     assert set(log) == {PRIMARY}
     result = next(e for n, e in events if n == "result")
-    assert result["llm"]["fallback_used"] is False and result["llm"]["model_used"] == PRIMARY
-    assert events[-1][0] == "status" and events[-1][1]["fallback_used"] is False
+    assert result["llm"]["model_used"] == PRIMARY and result["llm"]["models_used"] == [PRIMARY]
+    assert "fallback_used" not in result["llm"]
+    assert events[-1][0] == "status" and "fallback_used" not in events[-1][1]
 
 
-def test_overloaded_primary_is_rescued_by_fallback_and_reported(tmp_path, monkeypatch):
-    client, log = api_client(tmp_path, lambda model: unavailable() if model == PRIMARY else None, monkeypatch)
-    with client as c:
-        events = stream(c)
-        status = events[-1]
-        assert status[0] == "status" and status[1]["status"] == "paused_for_approval" and status[1]["fallback_used"] is True
-        gem = [e for n, e in events if n == "node" and e["engine"] == "gemini"]
-        assert gem and all(e["model_used"] == FALLBACK and e["fallback_used"] for e in gem)
-        assert not any(e.get("model_used") for n, e in events if n == "node" and e["engine"] == "deterministic")
-        result = next(e for n, e in events if n == "result")
-        assert result["llm"]["fallback_used"] and result["llm"]["model_used"] == FALLBACK and result["llm"]["retries"] >= 2
-
-        snap = c.get(f"/api/audit/{status[1]['thread_id']}").json()  # metadata survives a page refresh
-        assert snap["llm"]["fallback_used"] is True
-        # credentials / metadata are not in the checkpointed values
-        assert "secret" not in json.dumps(snap).lower() and "test-key" not in json.dumps(snap)
-
-
-def test_total_outage_emits_retryable_error_with_partial_state(tmp_path, monkeypatch):
+def test_overloaded_primary_surfaces_retryable_error_without_fallback(tmp_path, monkeypatch):
     client, log = api_client(tmp_path, lambda model: unavailable(), monkeypatch)
     with client as c:
+        c.headers.update(helpers.auth_headers(c))
         events = stream(c)
         assert events[-1][0] == "error"
         err = events[-1][1]
-        assert err["kind"] == "unavailable" and err["retryable"] is True and "temporarily overloaded" in err["message"]
-        assert len(log) == 6  # one run: 3 attempts x 2 models, then the circuit breaker stops further calls
+        assert err["kind"] == "unavailable" and err["retryable"] is True
+        assert "No fallback model" in err["message"] and PRIMARY in err["message"]
+        assert len(log) == 3  # 3 attempts on the primary; the circuit breaker stops further calls
         snap = c.get(f"/api/audit/{err['thread_id']}").json()
         assert [e["node"] for e in snap["trace"]][0] == "ingest_parser"
+        hist = c.get("/api/audits").json()
+        assert hist["items"][0]["status"] == "error"
 
 
 def test_invalid_key_fails_fast_with_non_retryable_auth_error(tmp_path, monkeypatch):
     client, log = api_client(tmp_path, lambda model: RuntimeError("400 API_KEY_INVALID. API key not valid."), monkeypatch)
     with client as c:
+        c.headers.update(helpers.auth_headers(c))
         events = stream(c)
     err = events[-1][1]
     assert events[-1][0] == "error" and err["kind"] == "auth" and err["retryable"] is False
-    assert len(log) == 1 and "test-key" not in json.dumps(events)
+    assert len(log) == 1
+    assert "secret" not in json.dumps(events).lower()
 
 
 def test_long_input_emits_notice_event(tmp_path, monkeypatch):
     client, _ = api_client(tmp_path, lambda model: None, monkeypatch)
-    big = TEXT + "\n\n" + "2. Filler\n" + ("Some more policy words go here. " * 600)
+    big = helpers.TEXT + "\n\n" + "2. Filler\n" + ("Some more policy words go here. " * 600)
     with client as c:
-        with c.stream("POST", "/api/audit/stream", json={"text": big}, headers={"X-Gemini-Api-Key": "k"}) as r:
+        c.headers.update(helpers.auth_headers(c))
+        with c.stream("POST", "/api/audit/stream", json={"text": big}) as r:
+            assert r.status_code == 200
             body = "".join(r.iter_lines())
     assert "event:notice" in body.replace(" ", "") and "12,000" in body

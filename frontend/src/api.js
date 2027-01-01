@@ -102,7 +102,7 @@ export const approveAudit = (threadId, body) =>
  * A watchdog aborts the request if no bytes arrive for `idleTimeoutMs`, so a stalled
  * connection can never hang the UI silently.
  */
-export async function streamAudit({ text, model, signal, onEvent, idleTimeoutMs = 45000 }) {
+export async function streamAudit({ text, engine, model, forceRerun, signal, onEvent, idleTimeoutMs = 45000 }) {
   const controller = new AbortController();
   let idleTimedOut = false;
   let timer;
@@ -124,7 +124,7 @@ export async function streamAudit({ text, model, signal, onEvent, idleTimeoutMs 
     const res = await fetch(`${BASE}/api/audit/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...authHeaders(getToken()) },
-      body: JSON.stringify({ text, model: model || null }),
+      body: JSON.stringify({ text, engine: engine || null, model: model || null, force_rerun: Boolean(forceRerun) }),
       signal: controller.signal,
     });
     if (!res.ok || !res.body) {

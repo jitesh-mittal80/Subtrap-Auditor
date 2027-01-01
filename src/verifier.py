@@ -1,9 +1,13 @@
-"""Deterministic (no-LLM) quote verification and Consumer Friction Score.
+"""Deterministic (no-LLM) quote verification, citation repair and Consumer Friction Score.
 
 The verifier is the project's anti-hallucination guard: every ``verbatim_quote``
-an LLM produces must be found in the normalised source text, either as an
-exact substring or via a ``rapidfuzz`` partial-ratio fallback (>= 92).
+an LLM or rule produces must be found in the normalised source text, either as
+an exact substring or via a ``rapidfuzz`` partial-ratio fallback (>= 92). Quotes
+that only miss by an offset / whitespace shift are snapped to the true source
+span; ``repair_quote`` performs the same snapping at a lower threshold for the
+citation-repair step.
 """
+import hashlib
 import math
 import re
 import unicodedata
@@ -13,7 +17,9 @@ from typing import Any, Optional
 from rapidfuzz import fuzz
 
 FUZZY_THRESHOLD = 92.0
+REPAIR_THRESHOLD = 80.0
 MIN_QUOTE_CHARS = 12
+SEVERITY_ORDER: dict[str, int] = {"High": 0, "Medium": 1, "Low": 2}
 
 _TRANSLATE = str.maketrans(
     {
@@ -29,6 +35,17 @@ def normalize_for_match(text: str) -> str:
     """Canonicalise text for comparison: NFKC, straight quotes/dashes, single spaces."""
     t = unicodedata.normalize("NFKC", text or "").translate(_TRANSLATE)
     return re.sub(r"\s+", " ", t).strip()
+
+
+def canonical_text(text: str) -> str:
+    """Stable canonical form used for content hashing: NFKC + casefold + single spaces."""
+    t = unicodedata.normalize("NFKC", text or "").translate(_TRANSLATE)
+    return re.sub(r"\s+", " ", t).strip().casefold()
+
+
+def content_hash(text: str) -> str:
+    """SHA-256 of the canonical text - the caching/dedup key for identical inputs."""
+    return hashlib.sha256(canonical_text(text).encode("utf-8", "ignore")).hexdigest()
 
 
 def _strip_wrapping_quotes(q: str) -> str:
@@ -49,6 +66,40 @@ class QuoteCheck:
     score: float
     matched_text: Optional[str]
     reason: str = ""
+
+
+def repair_quote(
+    quote: str,
+    source: str,
+    *,
+    threshold: float = REPAIR_THRESHOLD,
+    source_is_normalized: bool = False,
+) -> Optional[str]:
+    """Deterministically relocate a shifted/whitespace-mangled quote in the source.
+
+    Uses a lower fuzzy threshold than verification, so citations that failed the
+    strict pass can still be snapped to the true contiguous source span. Returns
+    the snapped span, or ``None`` when the quote is ungrounded (unrecoverable).
+    """
+    q = _strip_wrapping_quotes(normalize_for_match(quote))
+    s = source if source_is_normalized else normalize_for_match(source)
+    if len(q) < MIN_QUOTE_CHARS:
+        return None
+    idx = s.find(q)
+    if idx >= 0:
+        return s[idx : idx + len(q)]
+    alignment = fuzz.partial_ratio_alignment(q.lower(), s.lower())
+    if alignment is None or alignment.score < threshold:
+        return None
+    if len(s) != len(s.lower()):
+        return None  # offsets are only trustworthy when lowercasing kept the length
+    start, end = alignment.dest_start, alignment.dest_end
+    while start > 0 and not s[start - 1].isspace():  # snap to whole words
+        start -= 1
+    while end < len(s) and not s[end].isspace():
+        end += 1
+    snapped = s[start:end].strip()
+    return snapped if len(snapped) >= MIN_QUOTE_CHARS else None
 
 
 def verify_quote(
@@ -101,10 +152,11 @@ def verify_findings(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split findings into ``(verified, rejected)``.
 
-    Verified findings gain ``verification`` ({method, score}) and, when the
-    match was fuzzy, ``verbatim_quote`` is snapped to the true source span
-    (the model's original wording is kept as ``original_quote``).
-    Rejected entries look like ``{"finding": {...}, "reason": str, "score": float}``.
+    Verified findings gain ``verification`` ({"method"}) plus a deterministic
+    ``start_offset`` into the normalised source; a fuzzy match snaps
+    ``verbatim_quote`` to the true source span (the original wording is kept as
+    ``original_quote``). Rejected entries look like ``{"finding": {...}, "reason": str}``
+    and are handed to the citation-repair step.
     """
     norm_source = normalize_for_match(source)
     verified: list[dict[str, Any]] = []
@@ -119,9 +171,10 @@ def verify_findings(
             if check.matched_text:
                 vf["verbatim_quote"] = check.matched_text
             vf["verification"] = {"method": check.method, "score": check.score}
+            vf["start_offset"] = norm_source.find(normalize_for_match(vf["verbatim_quote"]))
             verified.append(vf)
         else:
-            rejected.append({"finding": dict(f), "reason": check.reason, "score": check.score})
+            rejected.append({"finding": dict(f), "reason": check.reason})
     return verified, rejected
 
 

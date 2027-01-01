@@ -1,12 +1,18 @@
-"""Request / response models for the SubTrap Auditor HTTP + WebSocket API."""
+"""Request / response models for the SubTrap Auditor HTTP + WebSocket API.
+
+UI-facing serializers intentionally exclude runtime debug internals (retry counts,
+LLM call metadata, internal worker state). They DO carry clean provenance: the
+selected/executed ``engine`` and, for LLM runs, the ``model_used``.
+"""
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from src.state import ActionType
+from src.state import ACTION_TYPES, ActionType
 
 ModelId = Field(default=None, pattern=r"^[A-Za-z0-9._\-]{1,64}$", description="Gemini model id override.")
 AuditStatus = Literal["running", "paused_for_approval", "completed", "error"]
+EngineChoice = Literal["python", "llm"]
 
 
 class ConfigOut(BaseModel):
@@ -17,17 +23,26 @@ class ConfigOut(BaseModel):
     models: list[str]
     action_types: list[str]
     max_repair_attempts: int
-    llm_request_timeout_seconds: float
-    llm_max_retries: int
     input_budget_chars: int
     gemini_enabled: bool
+    engines: list[str]
+    ruleset_version: str
+    schema_version: str
 
 
 class AuditRequest(BaseModel):
-    """Start a new audit."""
+    """Start a new audit.
+
+    ``engine`` selects the audit engine explicitly: ``"python"`` runs the fully
+    deterministic rule/DOM pipeline (no Gemini calls, works while Gemini AI is
+    disabled); ``"llm"`` runs the Gemini-assisted pipeline. ``force_rerun``
+    bypasses the content-hash result cache.
+    """
 
     text: str = Field(min_length=1, max_length=200_000, description="Raw policy text or HTML.")
+    engine: EngineChoice = Field(default="llm", description="Audit engine: python (deterministic) or llm (Gemini-assisted).")
     model: Optional[str] = ModelId
+    force_rerun: bool = Field(default=False, description="Ignore the content-hash cache and re-execute the audit.")
 
     @field_validator("text")
     @classmethod
@@ -55,13 +70,18 @@ class ApproveRequest(BaseModel):
 
 
 class AuditSnapshot(BaseModel):
-    """Everything the UI needs to render a thread (live or after a page refresh)."""
+    """Everything the UI needs to render a thread (live, cached, or after a refresh).
+
+    Carries engine provenance (``engine``; ``model_used`` for LLM runs and
+    ``cached`` for cache-served reports) but no runtime diagnostics.
+    """
 
     thread_id: str
     status: AuditStatus
+    engine: EngineChoice = "llm"
     is_html: bool = False
     error: Optional[str] = None
-    retry_count: int = 0
+    retry_count: int = Field(default=0, description="Citation-repair passes consumed (graph state; not rendered as a runtime widget).")
     friction_score: Optional[int] = None
     risk_grade: Optional[str] = None
     severity_breakdown: dict[str, int] = Field(default_factory=dict)
@@ -76,17 +96,17 @@ class AuditSnapshot(BaseModel):
     approval: Optional[dict[str, Any]] = None
     drafted_notice: Optional[dict[str, Any]] = None
     pending_approval: Optional[dict[str, Any]] = None
-    llm: Optional[dict[str, Any]] = Field(
-        default=None, description="Gemini usage metadata (model_used, retries). Not part of graph state."
-    )
     next_nodes: list[str] = Field(default_factory=list, description="Graph nodes still to run (non-empty while paused/stranded).")
     trace: list[dict[str, Any]] = Field(default_factory=list)
+    model_used: Optional[str] = None
+    cached: bool = Field(default=False, description="True when this report was served from the content-hash cache.")
 
 
 class ApproveResponse(BaseModel):
     """Result of resuming the graph."""
 
     status: AuditStatus
+    engine: EngineChoice = "llm"
     notice: Optional[dict[str, Any]] = None
     snapshot: AuditSnapshot
 
@@ -96,10 +116,12 @@ class AuditHistoryItem(BaseModel):
 
     thread_id: str
     title: str
+    engine: EngineChoice = "llm"
     status: AuditStatus
     friction_score: Optional[int] = None
     risk_grade: Optional[str] = None
     model_used: Optional[str] = None
+    from_cache: bool = False
     created_at: str
     updated_at: str
     severity_breakdown: dict[str, int] = Field(default_factory=dict)

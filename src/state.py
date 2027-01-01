@@ -13,6 +13,16 @@ from pydantic import BaseModel, Field
 # Taxonomy & constants
 # --------------------------------------------------------------------------- #
 
+EngineId = Literal["python", "llm"]
+ENGINE_PYTHON: str = "python"
+ENGINE_LLM: str = "llm"
+ENGINES: tuple[str, ...] = (ENGINE_PYTHON, ENGINE_LLM)
+
+# Determinism / cache invalidation versions. Bump when the rule set or the
+# serialized report schema changes so cached results are recomputed.
+RULESET_VERSION = "rules-2025-02-deterministic-v1"
+SCHEMA_VERSION = "audit-snapshot-v2"
+
 DarkPatternCategory = Literal[
     "Roach Motel",
     "Forced Continuity",
@@ -150,6 +160,7 @@ class AuditState(TypedDict, total=False):
 
     # ingest
     raw_input: str
+    engine: str  # "python" (deterministic rules) | "llm" (Gemini-assisted)
     is_html: bool
     clean_text: str
     sections: list[dict[str, Any]]

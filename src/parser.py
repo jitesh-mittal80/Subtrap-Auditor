@@ -565,3 +565,5 @@ def summarize_signals(signals: dict[str, Any]) -> str:
     if signals.get("price_mentions"):
         lines.append("- PRICES MENTIONED: " + ", ".join(signals["price_mentions"]))
     return "\n".join(lines) if lines else "HTML input: no suspicious DOM signals detected."
+
+

@@ -37,6 +37,7 @@ from .parser import (
 )
 from .state import (
     ACTION_TYPES,
+    ENGINE_PYTHON,
     MAX_RETRIES,
     TAXONOMY,
     AuditPlan,
@@ -45,7 +46,13 @@ from .state import (
     FindingsResult,
     RepairResult,
 )
-from .verifier import compute_friction_score, normalize_for_match, verify_findings
+from .verifier import (
+    SEVERITY_ORDER,
+    compute_friction_score,
+    normalize_for_match,
+    repair_quote,
+    verify_findings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +192,261 @@ class GeminiClient:
             f"Gemini is temporarily unavailable or rate-limited (tried {self.model}, "
             f"{self.max_attempts} attempts). Last error: {last_exc}"
         ) from last_exc
+
+
+# --------------------------------------------------------------------------- #
+# Deterministic (Python engine) rules
+# --------------------------------------------------------------------------- #
+
+_TEXT_RULES: list[dict[str, Any]] = [
+    {"re": re.compile(r"certified\s+mail|written\s+request[^.]{0,80}(?:sixty|60)\s*days|(?:cancel|cancellation)[^.]{0,120}(?:phone\s+call|in\s+person|front\s+desk)", re.I),
+     "category": "Roach Motel", "severity": "High", "title": "High-friction cancellation path",
+     "explanation": "Cancellation is restricted to slow or inconvenient channels with long notice periods, making leaving harder than joining."},
+    {"re": re.compile(r"automatic(?:ally)?\s+renew|auto[- ]renew|until\s+you\s+cancel|renews?\s+for\s+successive|charged\s+automatically", re.I),
+     "category": "Forced Continuity", "severity": "High", "title": "Automatic renewal without easy exit",
+     "explanation": "The subscription continues charging automatically until the customer cancels, with renewal terms stated in the same passage."},
+    {"re": re.compile(r"non[- ]refundable|no\s+refunds?\s+(?:will\s+be\s+)?(?:be\s+)?issued|surcharge|price\s+increase[^.]{0,40}notice|increases?\s+to\s+\$?\d", re.I),
+     "category": "Hidden Costs", "severity": "Medium", "title": "Buried fees or non-refundable charges",
+     "explanation": "Fees, surcharges or price increases are disclosed as non-refundable or only via distant notice language."},
+    {"re": re.compile(r"binding\s+(?:individual\s+)?arbitration|waive[^.]{0,60}(?:class\s+action|jury\s+trial)|(?:sell|sharing)[^.]{0,60}(?:personal\s+(?:data|information)|marketing\s+partners)", re.I),
+     "category": "Misdirection", "severity": "High", "title": "Rights waiver or data resale in boilerplate",
+     "explanation": "Material rights (court access, class actions) or personal data resale are tucked into dense boilerplate."},
+    {"re": re.compile(r"pre[- ](?:checked|selected)|selected\s+by\s+default|automatically\s+included|added\s+to\s+your\s+order\s+by\s+default", re.I),
+     "category": "Pre-selected Add-ons", "severity": "Medium", "title": "Add-on selected by default",
+     "explanation": "A paid extra or consent is opted in by default rather than by an explicit customer choice."},
+    {"re": re.compile(r"no\s*[,]?\s*thanks?,?\s*i\s+(?:don'?t|do\s+not)\s+(?:want|like|need)|i\s+(?:hate|don'?t\s+like)\s+(?:saving|discount)", re.I),
+     "category": "Confirmshaming", "severity": "Low", "title": "Guilt-tripping decline wording",
+     "explanation": "The decline option is worded to shame the customer for refusing the offer."},
+]
+
+_DOM_RULES: list[tuple[str, list[str], str, str, str, str]] = [
+    # (signal list key, name keywords filter (empty = all), category, severity, title, explanation)
+    ("prechecked_checkboxes", [], "Pre-selected Add-ons", "High", "Pre-checked paid option",
+     "A checkbox or option carrying a charge/consent is pre-selected at sign-up."),
+    ("hidden_text", [], "Misdirection", "High", "Material terms hidden from view",
+     "Terms that affect price or rights are hidden in the page via hidden/zero-size styling."),
+    ("tiny_text", [], "Hidden Costs", "Medium", "Fine-print disclosure",
+     "Material pricing terms are rendered in a tiny font that most customers will not read."),
+    ("low_contrast_text", [], "Hidden Costs", "Medium", "Low-contrast disclosure",
+     "Material terms are rendered with contrast below WCAG minimums, obscuring them."),
+    ("confirmshaming_candidates", [], "Confirmshaming", "Medium", "Confirmshaming control",
+     "A decline control uses guilt-tripping wording to push the customer into accepting."),
+]
+
+_SENT_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n{2,}")
+
+
+def _sentence_span(text: str, pos: int, limit: int = 300) -> Optional[str]:
+    """Return the sentence containing ``pos`` (exact contiguous substring of ``text``)."""
+    start = max(text.rfind("\n", 0, pos), text.rfind(". ", 0, pos), text.rfind("! ", 0, pos), text.rfind("? ", 0, pos), 0)
+    end = len(text)
+    for m in _SENT_BOUNDARY.finditer(text, pos):
+        end = m.start()
+        break
+    span = text[start:end].strip(" \t;-•")
+    return span[:limit] if len(span) >= MIN_QUOTE_CHARS_GRAPH else None
+
+
+MIN_QUOTE_CHARS_GRAPH = 12
+
+
+def _dom_evidence_text(entry: dict[str, Any]) -> str:
+    return entry.get("label") or entry.get("text") or ""
+
+
+def deterministic_investigator(state: AuditState) -> dict[str, Any]:
+    """(Deterministic) Rule + DOM-signal findings with exact source spans.
+
+    Produces the ``python`` engine's candidate findings: every quote is sliced
+    directly from the cleaned source text (or from DOM-block text retained by
+    the parser), so the verifier can ground each citation. No LLM is called.
+    """
+    clean = state["clean_text"]
+    signals = state.get("dom_signals", {}) or {}
+    collected: list[dict[str, Any]] = []
+
+    for rule in _TEXT_RULES:
+        for m in rule["re"].finditer(clean):
+            span = _sentence_span(clean, m.start())
+            if not span:
+                continue
+            collected.append({
+                "category": rule["category"], "severity": rule["severity"], "title": rule["title"],
+                "explanation": rule["explanation"], "verbatim_quote": span,
+                "dom_evidence": None, "confidence": 0.9,
+            })
+
+    if signals.get("is_html"):
+        for key, keywords, category, severity, title, explanation in _DOM_RULES:
+            for entry in signals.get(key, []) or []:
+                text = _dom_evidence_text(entry)
+                if keywords and not any(k in (entry.get("name", "") + text).lower() for k in keywords):
+                    continue
+                needle = normalize_for_match(text)
+                idx = normalize_for_match(clean).find(needle[:120]) if needle else -1
+                quote = None
+                if idx >= 0:
+                    quote = _sentence_span(clean, min(idx + 1, len(clean) - 1))
+                if not quote:
+                    pos = clean.find(text[:60])
+                    if pos >= 0:
+                        quote = _sentence_span(clean, pos)
+                if not quote:
+                    continue
+                collected.append({
+                    "category": category, "severity": severity, "title": title,
+                    "explanation": explanation, "verbatim_quote": quote,
+                    "dom_evidence": f"{key}:{entry.get('name') or entry.get('reason') or entry.get('font_size') or ''}".strip(),
+                    "confidence": 0.85,
+                })
+
+    checks = [{"name": c["name"], "focus": c["focus"], "priority": i} for i, c in enumerate(DEFAULT_CHECKS[:4], start=1)]
+    detail = f"{len(collected)} rule/DOM-based candidate findings (python engine)"
+    return {
+        "audit_plan": checks,
+        "findings": finalize_findings(collected, clean),
+        "trace": [_event("deterministic_investigator", detail)],
+    }
+
+
+_VALID_CATEGORIES = set(TAXONOMY)
+
+
+def finalize_findings(findings: list[dict[str, Any]], clean_text: str) -> list[dict[str, Any]]:
+    """Strict enums + dedupe + deterministic ordering for candidate findings.
+
+    Drops findings whose ``category``/``severity`` are outside the strict enums,
+    deduplicates on ``(category, severity, start_offset, normalized_quote)`` and
+    sorts by that same key, then reassigns stable ids F1..Fn.
+    """
+    norm_source = normalize_for_match(clean_text)
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    dropped = 0
+    for f in findings or []:
+        category = f.get("category")
+        severity = f.get("severity")
+        if category not in _VALID_CATEGORIES or severity not in SEVERITY_ORDER:
+            dropped += 1
+            continue
+        quote = (f.get("verbatim_quote") or "").strip()
+        if not quote:
+            dropped += 1
+            continue
+        quote_norm = normalize_for_match(quote)
+        offset = norm_source.find(quote_norm)
+        key = (category, severity, offset, quote_norm[:200])
+        if key in seen:
+            continue
+        seen.add(key)
+        item = dict(f)
+        item.update(category=category, severity=severity, verbatim_quote=quote, start_offset=offset)
+        out.append(item)
+    # Stable ids follow the candidate collection order (F1, F2, ...) so downstream
+    # citation-repair decisions and human approvals reference predictable ids; the
+    # returned list is then sorted deterministically for presentation.
+    for n, item in enumerate(out, start=1):
+        item["id"] = f"F{n}"
+    out.sort(key=lambda f: (
+        f["category"], SEVERITY_ORDER[f["severity"]], f.get("start_offset", -1), normalize_for_match(f["verbatim_quote"])
+    ))
+    if dropped:
+        logger.info("finalize_findings dropped %d candidate(s) with invalid enum values", dropped)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Deterministic notice drafting (python engine)
+# --------------------------------------------------------------------------- #
+
+_DETERMINISTIC_LEGAL_NOTES: dict[str, list[str]] = {
+    ACTION_TYPES[0]: [
+        "FTC Act Section 5 (15 U.S.C. § 45) - unfair or deceptive practices",
+        "Restore Online Shoppers' Confidence Act (15 U.S.C. §§ 8401-8405) - negative-option sales",
+        "Applicable state automatic-renewal laws (e.g. California Bus. & Prof. Code §§ 17600-17606)",
+        "EU Consumer Rights Directive 2011/83/EU, where applicable",
+    ],
+    ACTION_TYPES[1]: [
+        "GDPR Art. 7(3) (withdraw consent), Art. 17 (erasure), Art. 21 (objection)",
+        "CCPA/CPRA Cal. Civ. Code § 1798.105 (deletion) and § 1798.120 (opt-out of sale/sharing)",
+    ],
+    ACTION_TYPES[2]: [
+        "FTC Act Section 5; ROSCA (15 U.S.C. §§ 8401-8405)",
+        "EU Unfair Commercial Practices Directive 2005/29/EC; Digital Services Act Art. 25 (platforms)",
+    ],
+}
+
+
+def draft_notice(approval: dict[str, Any], verified_findings: list[dict[str, Any]], llm: Optional[LLMClient] = None) -> dict[str, Any]:
+    """Draft the human-approved notice.
+
+    ``llm=None`` (or a python-engine run) produces the fully deterministic
+    template below; otherwise the Gemini-assisted drafter is used. Both paths
+    guarantee every selected verified quote appears verbatim in the body.
+    """
+    by_id = {f["id"]: f for f in verified_findings or []}
+    selected = [by_id[i] for i in approval.get("selected_ids", []) if i in by_id]
+    action = approval["action_type"]
+    sender = approval.get("sender_name") or "[YOUR NAME]"
+    company = approval.get("company_name") or "[COMPANY NAME]"
+
+    evidence = "\n\n".join(
+        f"[{f['id']}] {f['category']} ({f['severity']}): {f['title']}\n"
+        f"Why it matters: {f['explanation']}\n"
+        f"Exact quote from your terms: \"{f['verbatim_quote']}\""
+        + (f"\nTechnical evidence: {f['dom_evidence']}" if f.get("dom_evidence") else "")
+        for f in selected
+    )
+
+    if llm is not None:
+        user = (
+            f"TASK: {action}\n{_LEGAL_GUIDE[action]}\n\nSender: {sender}\nCompany: {company}\n\n"
+            f"VERIFIED FINDINGS TO RAISE:\n{evidence}"
+        )
+        notice = llm.structured(DraftedNotice, DRAFTER_SYSTEM, user)
+        subject, body = notice.subject.strip(), notice.body.strip()
+    else:
+        subject = {
+            ACTION_TYPES[0]: "Immediate cancellation and refund demand",
+            ACTION_TYPES[1]: "Data opt-out and deletion notice",
+            ACTION_TYPES[2]: "Regulatory complaint summary",
+        }[action]
+        asks = {
+            ACTION_TYPES[0]: ["Cancel the subscription effective immediately.",
+                              "Refund charges incurred under the practices quoted below.",
+                              "Confirm cancellation and refund in writing within 14 days."],
+            ACTION_TYPES[1]: ["Stop selling or sharing my personal data.",
+                              "Delete all personal data you hold about me.",
+                              "Confirm completion of these requests in writing within the statutory period."],
+            ACTION_TYPES[2]: ["Investigate the practices quoted below.",
+                              "Require the company to cease the identified practices.",
+                              "Notify me of any enforcement action taken."],
+        }[action]
+        body = (
+            f"To: {company}\nFrom: {sender}\nSubject: {subject}\n\n"
+            f"I am writing regarding the subscription terms quoted verbatim below, which I identified as "
+            f"potentially problematic for consumers.\n\nIDENTIFIED TERMS\n{evidence}\n\nREQUESTED ACTIONS\n"
+            + "\n".join(f"{i}. {a}" for i, a in enumerate(asks, start=1))
+            + "\n\nLEGAL REFERENCES (informational, applicability depends on jurisdiction)\n"
+            + "\n".join(f"- {r}" for r in _DETERMINISTIC_LEGAL_NOTES[action])
+            + "\n\nPlease respond in writing. Account reference: [ACCOUNT EMAIL].\n\n"
+            + "This notice was assembled deterministically from verified document quotes. "
+            + "It is informational and is not legal advice."
+        )
+
+    norm_body = normalize_for_match(body)
+    missing = [f for f in selected if normalize_for_match(f["verbatim_quote"]) not in norm_body]
+    if missing:  # deterministic guarantee that every approved quote is cited
+        body += "\n\nRelevant provisions quoted from the document:\n" + "\n".join(
+            f'- "{f["verbatim_quote"]}"' for f in missing
+        )
+    return {
+        "action_type": action,
+        "subject": subject,
+        "body": body,
+        "cited_finding_ids": [f["id"] for f in selected],
+        "disclaimer": "AI-generated or deterministically assembled draft for informational purposes; not legal advice. Review before sending.",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -394,10 +656,8 @@ def clause_investigator(state: AuditState, llm: LLMClient) -> dict[str, Any]:
             d["confidence"] = _clamp_conf(d.get("confidence"))
             d["verbatim_quote"] = d["verbatim_quote"].strip()
             collected.append(d)
-    for n, d in enumerate(collected, start=1):  # ids must be unique across chunks
-        d["id"] = f"F{n}"
     return {
-        "findings": collected,
+        "findings": finalize_findings(collected, clean),
         "trace": [_event("clause_investigator", f"{len(collected)} candidate findings from {len(chunks)} chunk(s)")],
     }
 
@@ -437,7 +697,6 @@ def quote_verifier(state: AuditState) -> dict[str, Any]:
             "category": r["finding"].get("category"),
             "quote": r["finding"].get("verbatim_quote"),
             "reason": r["reason"],
-            "score": r["score"],
             "attempt": attempt,
         }
         for r in rejected
@@ -464,11 +723,17 @@ def should_retry_extraction(state: AuditState) -> str:
 
 
 def _drop_entry(finding: dict[str, Any], attempt: int, reason: str) -> dict[str, Any]:
-    return {"id": finding["id"], "title": finding.get("title"), "attempt": attempt, "reason": reason}
+    return {"id": finding.get("id"), "title": finding.get("title"), "attempt": attempt, "reason": reason}
 
 
 def citation_repair(state: AuditState, llm: LLMClient) -> dict[str, Any]:
-    """(Gemini) Re-locate the true quote for rejected findings or drop them.
+    """Repair citations for rejected findings, or drop them as ungrounded.
+
+    Wired unconditionally after ``quote_verifier`` for BOTH engines:
+    - ``python`` engine: deterministic snapping against the normalised source
+      (``repair_quote``); anything unrecoverable is flagged ungrounded and dropped.
+    - ``llm`` engine: the model relocates the true contiguous quote (or drops the
+      claim); its replacement is re-verified by ``quote_verifier`` on the next pass.
 
     Bounded by ``MAX_RETRIES``: the router never sends more than that many
     passes, and this node re-checks the cap defensively. A failing repair call
@@ -476,12 +741,36 @@ def citation_repair(state: AuditState, llm: LLMClient) -> dict[str, Any]:
     """
     rejected = state.get("rejected_findings", [])
     attempt = state.get("retry_count", 0) + 1
+    engine = state.get("engine")
     if attempt > MAX_RETRIES:  # defensive: should be unreachable via should_retry_extraction
         return {
             "findings": [],
             "dropped_findings": [_drop_entry(r["finding"], attempt, "Repair budget exhausted.") for r in rejected],
             "retry_count": MAX_RETRIES,
             "trace": [_event("citation_repair", f"Repair cap ({MAX_RETRIES}) reached; {len(rejected)} claim(s) dropped", level="retry", attempt=MAX_RETRIES)],
+        }
+
+    repaired: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+
+    if engine == ENGINE_PYTHON:
+        norm_source = normalize_for_match(state["clean_text"])
+        for r in rejected:
+            f = r["finding"]
+            snapped = repair_quote(f.get("verbatim_quote") or "", norm_source, source_is_normalized=True)
+            if snapped:
+                repaired.append({**f, "verbatim_quote": snapped})
+            else:
+                dropped.append(_drop_entry(f, attempt, "Ungrounded citation: deterministic repair could not locate it in the source."))
+        detail = (
+            f"Normalized/verified {len(rejected)} shifted citation(s): {len(repaired)} snapped to the true source span, "
+            f"{len(dropped)} flagged ungrounded"
+        )
+        return {
+            "findings": repaired,
+            "dropped_findings": dropped,
+            "retry_count": attempt,
+            "trace": [_event("citation_repair", detail, repaired=len(repaired), dropped=len(dropped), attempt=attempt)],
         }
 
     listing = "\n\n".join(
@@ -499,17 +788,20 @@ def citation_repair(state: AuditState, llm: LLMClient) -> dict[str, Any]:
         failure = f"Repair call failed: {exc}"
         logger.warning("citation_repair LLM call failed: %s", exc)
 
-    repaired: list[dict[str, Any]] = []
-    dropped: list[dict[str, Any]] = []
+    norm_source = normalize_for_match(state["clean_text"])
     for r in rejected:  # decisions for unknown ids are ignored
         f = r["finding"]
         d = decisions.get(f["id"])
-        if d and d.action == "repair" and (d.verbatim_quote or "").strip():
-            repaired.append({**f, "verbatim_quote": d.verbatim_quote.strip()})
+        quote = (d.verbatim_quote or "").strip() if d and d.action == "repair" else ""
+        if quote:
+            # Re-submit for verification: the deterministic quote_verifier decides on the next
+            # pass whether this replacement is grounded, keeps looping until the cap, and only
+            # then records the claim as repaired / dropped.
+            repaired.append({**f, "verbatim_quote": quote})
         else:
             reason = failure or (d.reason if d and d.reason else "Model could not substantiate this finding from the source.")
             dropped.append(_drop_entry(f, attempt, reason))
-    detail = f"Retry loop #{attempt}/{MAX_RETRIES}: {len(repaired)} citation(s) re-submitted, {len(dropped)} unsubstantiated finding(s) dropped"
+    detail = f"Repair pass {attempt}/{MAX_RETRIES}: {len(repaired)} citation(s) re-submitted, {len(dropped)} unsubstantiated finding(s) dropped"
     if failure:
         detail += " (repair call failed)"
     return {
@@ -585,8 +877,10 @@ def human_approval_gate(state: AuditState) -> dict[str, Any]:
 
 
 def route_after_ingest(state: AuditState) -> str:
-    """Stop early if ingestion failed."""
-    return END if state.get("error") else "audit_planner"
+    """Stop early on ingestion failure; otherwise route by the selected engine."""
+    if state.get("error"):
+        return END
+    return "deterministic_investigator" if state.get("engine") == ENGINE_PYTHON else "audit_planner"
 
 
 def route_after_gate(state: AuditState) -> str:
@@ -595,42 +889,16 @@ def route_after_gate(state: AuditState) -> str:
 
 
 def action_drafter(state: AuditState, llm: LLMClient) -> dict[str, Any]:
-    """(Gemini) Draft the approved notice, citing exact verified quotes."""
+    """Draft the approved notice (deterministic template for the python engine)."""
     approval = state["approval"]
-    by_id = {f["id"]: f for f in state.get("verified_findings", [])}
-    selected = [by_id[i] for i in approval["selected_ids"] if i in by_id]
-    action = approval["action_type"]
-
-    evidence = "\n\n".join(
-        f"[{f['id']}] {f['category']} ({f['severity']}): {f['title']}\nWhy it matters: {f['explanation']}\n"
-        f"Exact quote: \"{f['verbatim_quote']}\"" + (f"\nDOM evidence: {f['dom_evidence']}" if f.get("dom_evidence") else "")
-        for f in selected
-    )
-    sender = approval.get("sender_name") or "[YOUR NAME]"
-    company = approval.get("company_name") or "[COMPANY NAME]"
-    user = (
-        f"TASK: {action}\n{_LEGAL_GUIDE[action]}\n\nSender: {sender}\nCompany: {company}\n\n"
-        f"VERIFIED FINDINGS TO RAISE:\n{evidence}"
-    )
-    notice = llm.structured(DraftedNotice, DRAFTER_SYSTEM, user)
-
-    body = notice.body.strip()
-    norm_body = normalize_for_match(body)
-    missing = [f for f in selected if normalize_for_match(f["verbatim_quote"]) not in norm_body]
-    if missing:  # deterministic guarantee that every approved quote is cited
-        body += "\n\nRelevant provisions quoted from the document:\n" + "\n".join(
-            f'- "{f["verbatim_quote"]}"' for f in missing
-        )
+    use_llm = state.get("engine") != ENGINE_PYTHON and llm is not None
+    notice = draft_notice(approval, state.get("verified_findings", []), llm if use_llm else None)
     return {
-        "drafted_notice": {
-            "action_type": action,
-            "subject": notice.subject.strip(),
-            "body": body,
-            "cited_finding_ids": [f["id"] for f in selected],
-            "disclaimer": "AI-generated draft for informational purposes; not legal advice. Review before sending.",
-        },
-        "trace": [_event("action_drafter", f"Drafted '{action}' citing {len(selected)} verified quote(s)")],
+        "drafted_notice": notice,
+        "trace": [_event("action_drafter", f"Drafted '{approval['action_type']}' citing {len(notice['cited_finding_ids'])} verified quote(s)")],
     }
+
+
 
 
 # --------------------------------------------------------------------------- #
@@ -653,6 +921,7 @@ def build_graph(llm: LLMClient, checkpointer: Optional[Any] = None) -> Any:
     g = StateGraph(AuditState)
     g.add_node("ingest_parser", ingest_parser)
     g.add_node("audit_planner", _bind(audit_planner, llm, "audit_planner"))
+    g.add_node("deterministic_investigator", deterministic_investigator)
     g.add_node("clause_investigator", _bind(clause_investigator, llm, "clause_investigator"))
     g.add_node("quote_verifier", quote_verifier)
     g.add_node("citation_repair", _bind(citation_repair, llm, "citation_repair"))
@@ -661,8 +930,14 @@ def build_graph(llm: LLMClient, checkpointer: Optional[Any] = None) -> Any:
     g.add_node("action_drafter", _bind(action_drafter, llm, "action_drafter"))
 
     g.add_edge(START, "ingest_parser")
-    g.add_conditional_edges("ingest_parser", route_after_ingest, {"audit_planner": "audit_planner", END: END})
+    g.add_conditional_edges(
+        "ingest_parser",
+        route_after_ingest,
+        {"audit_planner": "audit_planner", "deterministic_investigator": "deterministic_investigator", END: END},
+    )
     g.add_edge("audit_planner", "clause_investigator")
+    g.add_edge("deterministic_investigator", "quote_verifier")
+    g.add_edge("clause_investigator", "quote_verifier")
     g.add_edge("clause_investigator", "quote_verifier")
     g.add_conditional_edges(
         "quote_verifier", should_retry_extraction, {"citation_repair": "citation_repair", "risk_scorer": "risk_scorer"}

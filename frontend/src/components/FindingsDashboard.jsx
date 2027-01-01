@@ -110,9 +110,8 @@ function FindingCard({ finding, signals, defaultOpen }) {
           )}
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
             <span>ID {finding.id}</span>
-            <span>Model confidence {Math.round((finding.confidence ?? 0) * 100)}%</span>
-            <span>Quote check: {v.method || "?"} match ({v.score ?? "?"}%)</span>
-            {finding.original_quote && norm(finding.original_quote) !== norm(finding.verbatim_quote) && <span className="text-amber-500">Snapped from fuzzy match</span>}
+            <span>Grounded quote: {v.method || "?"} match</span>
+            {finding.original_quote && norm(finding.original_quote) !== norm(finding.verbatim_quote) && <span className="text-amber-500">Snapped to the true source span</span>}
           </div>
         </div>
       )}
@@ -162,19 +161,18 @@ const OUTCOME = {
   discarded: ["discarded", "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300"],
 };
 
-/** Collapsible panel: claims the verifier rejected, and those the repair loop fixed. */
-function ClaimsDrawer({ snapshot, maxRetries }) {
+/** Collapsible panel: claims the verifier rejected, and those the repair step fixed. */
+function ClaimsDrawer({ snapshot }) {
   const repaired = snapshot.repaired_findings || [];
   const repairedIds = new Set(repaired.map((r) => r.id));
   const droppedIds = new Set(snapshot.dropped_findings.map((d) => d.id));
   const unresolvedIds = new Set((snapshot.rejected_findings || []).map((r) => r.finding.id));
 
-  // One row per still-rejected claim (latest failure), with how many passes it failed.
+  // One row per still-rejected claim (latest failure).
   const byId = new Map();
   snapshot.rejection_log.forEach((r) => {
     if (repairedIds.has(r.id)) return;
-    const prev = byId.get(r.id);
-    byId.set(r.id, { ...r, passes: (prev?.passes || 0) + 1 });
+    if (!byId.has(r.id)) byId.set(r.id, r);
   });
   const rejected = [...byId.values()];
   const outcomeOf = (id) => (droppedIds.has(id) ? "dropped" : unresolvedIds.has(id) ? "unresolved" : "discarded");
@@ -182,8 +180,8 @@ function ClaimsDrawer({ snapshot, maxRetries }) {
   return (
     <div className="animate-fade-up space-y-5 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
       <p className="text-sm text-slate-500">
-        The deterministic verifier checks every LLM quote against your document. Failed claims get up to {maxRetries} citation-repair
-        passes ({snapshot.retry_count} used); anything still unsubstantiated is dropped and never reaches the score.
+        Every quote is grounded against your document. Shifted citations are snapped to the true source span;
+        anything unrecoverable is flagged ungrounded and never reaches the score.
       </p>
 
       <div>
@@ -194,7 +192,7 @@ function ClaimsDrawer({ snapshot, maxRetries }) {
             <div key={`${r.id}-${r.attempt}`} className="rounded-xl border border-emerald-200 p-3 dark:border-emerald-900">
               <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
                 <span className="font-semibold">[{r.id}] {r.title}</span>
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">repaired on loop {r.attempt}</span>
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">repaired citation</span>
               </div>
               <div className="label">Rejected quote</div>
               <blockquote className="mb-2 whitespace-pre-wrap break-words rounded border-l-4 border-red-400 bg-red-50 px-3 py-2 font-mono text-xs text-red-900 line-through decoration-red-300 dark:bg-red-950/30 dark:text-red-200">{r.rejected_quote}</blockquote>
@@ -216,13 +214,9 @@ function ClaimsDrawer({ snapshot, maxRetries }) {
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-semibold">[{r.id}] {r.title}</span>
                   <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${cls}`}>{text}</span>
-                  <span className="text-xs text-slate-400">failed {r.passes} pass{r.passes === 1 ? "" : "es"}</span>
                 </div>
                 <blockquote className="mt-2 whitespace-pre-wrap break-words rounded border-l-4 border-red-400 bg-red-50 px-3 py-2 font-mono text-xs text-red-900 dark:bg-red-950/30 dark:text-red-200">{r.quote}</blockquote>
                 <p className="mt-2 text-xs text-slate-500">{r.reason}</p>
-                {snapshot.dropped_findings.filter((d) => d.id === r.id).map((d, i) => (
-                  <p key={i} className="mt-1 text-xs text-slate-400">Repair note (loop {d.attempt}): {d.reason}</p>
-                ))}
               </div>
             );
           })}
@@ -233,7 +227,7 @@ function ClaimsDrawer({ snapshot, maxRetries }) {
 }
 
 /** Friction score, severity breakdown, verified finding cards, rejected-claims drawer. */
-export default function FindingsDashboard({ snapshot, maxRetries = 2 }) {
+export default function FindingsDashboard({ snapshot }) {
   const [drawer, setDrawer] = useState(false);
   if (!snapshot || snapshot.friction_score == null) return null;
 
@@ -284,7 +278,7 @@ export default function FindingsDashboard({ snapshot, maxRetries = 2 }) {
             </div>
           )}
           <p className="text-xs text-slate-400">
-            {findings.length} verified · {rejected} rejected by the verifier · {repairedCount} repaired · {snapshot.retry_count}/{maxRetries} citation-repair loop{maxRetries === 1 ? "" : "s"} used
+            {findings.length} verified · {rejected} rejected by verification · {repairedCount} repaired citations · engine: {snapshot.engine === "python" ? "Python rules" : "Gemini-assisted"}{snapshot.cached ? " · served from the saved result for this input" : ""}
           </p>
         </div>
       </div>
@@ -301,7 +295,7 @@ export default function FindingsDashboard({ snapshot, maxRetries = 2 }) {
         )}
       </div>
 
-      {drawer && <div id="claims-drawer"><ClaimsDrawer snapshot={snapshot} maxRetries={maxRetries} /></div>}
+      {drawer && <div id="claims-drawer"><ClaimsDrawer snapshot={snapshot} /></div>}
     </section>
   );
 }

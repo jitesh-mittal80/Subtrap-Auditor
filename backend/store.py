@@ -4,6 +4,7 @@ All helpers are synchronous and short-lived: call them from async code via
 ``asyncio.to_thread`` so the event loop is never blocked on the database.
 Ownership is always enforced by ``user_id`` looked up server-side.
 """
+import hashlib
 import logging
 import os
 import re
@@ -12,7 +13,9 @@ from typing import Any, Optional
 
 from sqlalchemy import func, select
 
-from .db import AppSetting, AuditRun, User
+from src.state import RULESET_VERSION, SCHEMA_VERSION
+from src.verifier import content_hash
+from .db import AppSetting, AuditCache, AuditRun, User
 
 logger = logging.getLogger("subtrap.store")
 
@@ -34,16 +37,22 @@ def derive_title(text: str, limit: int = 120) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, model: str) -> None:
+def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, engine: str, model: Optional[str] = None, from_cache: bool = False) -> None:
     with session_factory() as session:
-        session.add(AuditRun(thread_id=thread_id, user_id=user_id, title=title, status="running", model_used=model))
+        session.add(AuditRun(
+            thread_id=thread_id, user_id=user_id, title=title, engine=engine or "llm",
+            status="running", model_used=model, from_cache=from_cache,
+        ))
         session.commit()
 
 
 def apply_snapshot_fields(row: AuditRun, snap: dict[str, Any]) -> None:
     row.status = snap.get("status") or row.status
+    row.engine = snap.get("engine") or row.engine or "llm"
     row.friction_score = snap.get("friction_score")
     row.risk_grade = snap.get("risk_grade")
+    row.model_used = snap.get("model_used", row.model_used)
+    row.from_cache = bool(snap.get("cached", row.from_cache))
     row.severity_breakdown = snap.get("severity_breakdown") or {}
     row.category_breakdown = snap.get("category_breakdown") or {}
     row.snapshot = snap
@@ -101,15 +110,56 @@ def history_item(row: AuditRun) -> dict[str, Any]:
     return {
         "thread_id": row.thread_id,
         "title": row.title,
+        "engine": row.engine or "llm",
         "status": row.status,
         "friction_score": row.friction_score,
         "risk_grade": row.risk_grade,
         "model_used": row.model_used,
+        "from_cache": bool(row.from_cache),
         "created_at": row.created_at.isoformat(),
         "updated_at": row.updated_at.isoformat(),
         "severity_breakdown": row.severity_breakdown or {},
         "category_breakdown": row.category_breakdown or {},
     }
+
+
+# --------------------------------------------------------------------------- #
+# Content-hash result cache (deterministic re-runs)
+# --------------------------------------------------------------------------- #
+
+
+def audit_cache_key(user_id: uuid.UUID, text_sha256: str, engine: str, model_id: str) -> str:
+    composite = "|".join([str(user_id), text_sha256, engine, RULESET_VERSION, SCHEMA_VERSION, model_id])
+    return hashlib.sha256(composite.encode("utf-8")).hexdigest()
+
+
+def cache_model_id(engine: str, model: Optional[str]) -> str:
+    """Model provenance for the cache key: the LLM's model id, or the ruleset marker."""
+    return (model or "") if engine == "llm" else "rules"
+
+
+def cache_get(session_factory, user_id: uuid.UUID, text_sha256: str, engine: str, model_id: str) -> Optional[dict[str, Any]]:
+    key = audit_cache_key(user_id, text_sha256, engine, model_id)
+    with session_factory() as session:
+        row = session.get(AuditCache, key)
+        if row is None:
+            return None
+        return dict(row.snapshot)
+
+
+def cache_put(session_factory, user_id: uuid.UUID, text_sha256: str, engine: str, model_id: str, snapshot: dict[str, Any]) -> None:
+    key = audit_cache_key(user_id, text_sha256, engine, model_id)
+    with session_factory() as session:
+        row = session.get(AuditCache, key)
+        if row is None:
+            session.add(AuditCache(
+                key_hash=key, user_id=user_id, text_sha256=text_sha256, engine=engine,
+                ruleset_version=RULESET_VERSION, schema_version=SCHEMA_VERSION,
+                model_id=model_id, snapshot=snapshot,
+            ))
+        else:
+            row.snapshot = snapshot
+        session.commit()
 
 
 # --------------------------------------------------------------------------- #

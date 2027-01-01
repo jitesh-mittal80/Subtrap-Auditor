@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApiError, approveAudit, getAudit, getAuditDetail, getConfig, getMe, listAudits, logout,
-  openAuditSocket, setGeminiEnabled, setToken, streamAudit,
+  ApiError, getAuditDetail, getConfig, getMe, listAudits, logout, openAuditSocket, setGeminiEnabled,
+  setToken, streamAudit,
 } from "./api.js";
 import AuthPage from "./components/AuthPage.jsx";
 import AuditInput from "./components/AuditInput.jsx";
@@ -14,7 +14,6 @@ import SettingsPanel from "./components/SettingsPanel.jsx";
 import Sidebar from "./components/Sidebar.jsx";
 
 const MODELS = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
-const MODEL_FIELDS = ["model_used", "retries"];
 const HISTORY_PAGE = 10;
 
 function setThreadParam(threadId) {
@@ -24,23 +23,11 @@ function setThreadParam(threadId) {
   window.history.replaceState(null, "", url);
 }
 
-/** Server trace (from the checkpoint) lacks per-node model info; keep what the live events carried. */
-function mergeTrace(prev, trace) {
-  return (trace || []).map((e, i) => {
-    const old = prev[i];
-    if (!old || old.node !== e.node) return e;
-    const extra = {};
-    MODEL_FIELDS.forEach((k) => old[k] !== undefined && (extra[k] = old[k]));
-    return { ...e, ...extra };
-  });
-}
-
 const ERROR_TITLES = {
   auth: "Gemini rejected the API key",
   request: "Gemini rejected the request",
   unavailable: "Gemini is overloaded right now",
   timeout: "The audit timed out",
-  disabled: "Gemini AI is disabled",
 };
 
 export default function App() {
@@ -50,15 +37,16 @@ export default function App() {
 
   const [config, setConfig] = useState({
     has_server_key: false, default_model: MODELS[0], models: MODELS, action_types: [],
-    max_repair_attempts: 2, input_budget_chars: 12000, gemini_enabled: true,
+    gemini_enabled: true, engines: ["python", "llm"],
   });
   const [text, setText] = useState("");
+  const [engine, setEngine] = useState("llm"); // explicit engine choice: "python" | "llm"
   const [model, setModel] = useState(MODELS[0]);
+  const [forceRerun, setForceRerun] = useState(false);
 
   const [threadId, setThreadId] = useState(null);
   const [events, setEvents] = useState([]);
   const [snapshot, setSnapshot] = useState(null);
-  const [llm, setLlm] = useState(null); // {model_used, retries, primary_model, notes}
   const [notices, setNotices] = useState([]);
   // idle | running | paused_for_approval | completed | error | interrupted
   const [status, setStatus] = useState("idle");
@@ -89,12 +77,12 @@ export default function App() {
       .catch(() => setError("Cannot reach the API. Is `uvicorn backend.main:app` running on port 8000?"));
   }, []);
 
-  /** Load a server snapshot into the UI. A "running" snapshot with no live stream is a stranded run. */
+  /** Load a report snapshot into the UI. A "running" snapshot with no live stream is a stranded run. */
   const applySnapshot = useCallback((snap) => {
     setSnapshot(snap);
-    setEvents((prev) => mergeTrace(prev, snap.trace));
+    setEvents(snap.trace || []);
+    if (snap.engine) setEngine(snap.engine);
     setThreadId(snap.thread_id);
-    if (snap.llm) setLlm(snap.llm);
     if (snap.status === "running") {
       setStatus("interrupted");
       const retryDraft = snap.next_nodes?.includes("action_drafter");
@@ -180,28 +168,6 @@ export default function App() {
   }, [threadId, status]);
 
   // ---- audit execution ---------------------------------------------------- //
-  const recover = async (tid, message, meta) => {
-    try {
-      const { snapshot: snap } = await getAuditDetail(tid);
-      if (snap) applySnapshot(snap);
-      else throw new Error("missing");
-      loadHistory(0, false);
-      if (snap?.status === "paused_for_approval" || snap?.status === "completed") {
-        setStatus(snap.status);
-        setError(null);
-        setErrorMeta(null);
-      } else {
-        setStatus("error");
-        setErrorMeta(meta);
-        setError(`${message} Partial progress was recovered from the server (thread ${tid.slice(0, 8)}…).`);
-      }
-    } catch {
-      setStatus("error");
-      setErrorMeta(meta);
-      setError(message);
-    }
-  };
-
   const run = async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -215,7 +181,6 @@ export default function App() {
     setErrorMeta(null);
     setSnapshot(null);
     setEvents([]);
-    setLlm(null);
     setNotices([]);
     setThreadId(null);
     setThreadParam(null);
@@ -225,7 +190,9 @@ export default function App() {
     try {
       await streamAudit({
         text,
-        model,
+        engine,
+        model: engine === "llm" ? model : null,
+        forceRerun,
         signal: controller.signal,
         onEvent: ({ event, data }) => {
           switch (event) {
@@ -239,19 +206,10 @@ export default function App() {
               break;
             case "node":
               setEvents((prev) => [...prev, data]);
-              if (data.model_used) {
-                setLlm((prev) => ({
-                  ...(prev || {}),
-                  primary_model: prev?.primary_model ?? model,
-                  model_used: data.model_used,
-                  retries: (prev?.retries || 0) + (data.retries || 0),
-                }));
-              }
               break;
             case "result":
               setSnapshot(data);
-              setEvents((prev) => mergeTrace(prev, data.trace));
-              if (data.llm) setLlm(data.llm);
+              setEvents(data.trace || []);
               break;
             case "status":
               terminal = true;
@@ -261,7 +219,6 @@ export default function App() {
               terminal = true;
               failure = data.message || "The audit failed.";
               meta = { kind: data.kind, retryable: data.retryable !== false };
-              if (data.llm) setLlm(data.llm);
               break;
             default:
               break;
@@ -287,7 +244,6 @@ export default function App() {
       setStatus("error");
       setErrorMeta(meta);
       setError(failure);
-      if (tid) await recover(tid, failure, meta);
     }
   };
 
@@ -297,7 +253,6 @@ export default function App() {
     abortRef.current?.abort();
     setSnapshot(null);
     setEvents([]);
-    setLlm(null);
     setNotices([]);
     setThreadId(null);
     setThreadParam(null);
@@ -320,7 +275,6 @@ export default function App() {
     try {
       const { snapshot: snap } = await getAuditDetail(tid);
       if (snap) {
-        setEvents([]);
         applySnapshot(snap);
         setThreadParam(tid);
         window.scrollTo({ top: 0 });
@@ -362,10 +316,9 @@ export default function App() {
   if (!me) return <AuthPage onAuthed={() => getMe().then(setMe).catch(() => setMe(null))} />;
 
   const running = status === "running";
-  const aiDisabled = !config.gemini_enabled;
   const canRetry =
     (status === "error" || status === "interrupted") && text.trim() && errorMeta?.retryable !== false
-    && errorMeta?.kind !== "auth" && errorMeta?.kind !== "disabled";
+    && errorMeta?.kind !== "auth";
   const bannerTitle = status === "interrupted" ? "Run interrupted" : ERROR_TITLES[errorMeta?.kind] || "The audit couldn’t finish";
 
   return (
@@ -398,11 +351,8 @@ export default function App() {
                     <div className="mt-0.5 break-words">{error}</div>
                     {errorMeta?.kind === "unavailable" && (
                       <div className="mt-1 text-xs opacity-80">
-                        Automatic retries on {model} were exhausted — no fallback model is used. Your input is preserved.
+                        Automatic retries on {model} were exhausted — no fallback model is used. Re-run, or switch to the Python rules engine for a deterministic result.
                       </div>
-                    )}
-                    {errorMeta?.kind === "disabled" && (
-                      <div className="mt-1 text-xs opacity-80">Enable the Gemini toggle in Settings to run AI-powered audits.</div>
                     )}
                   </div>
                   <button type="button" onClick={() => setError(null)} aria-label="Dismiss" className="font-bold">✕</button>
@@ -418,7 +368,9 @@ export default function App() {
 
             <AuditInput
               text={text}
-              onTextChange={(t) => setText(t)}
+              onTextChange={setText}
+              engine={engine}
+              onEngineChange={setEngine}
               models={config.models?.includes(model) ? config.models : [model, ...(config.models || [])]}
               model={model}
               onModelChange={setModel}
@@ -427,17 +379,20 @@ export default function App() {
               onCancel={cancel}
               inputBudget={config.input_budget_chars}
               geminiEnabled={config.gemini_enabled}
+              hasServerKey={config.has_server_key}
+              forceRerun={forceRerun}
+              onForceRerun={setForceRerun}
             />
 
-            <RunNotices llm={llm} notices={notices} status={status} />
+            <RunNotices notices={notices} />
 
             {(status !== "idle" || events.length > 0) && (
-              <PipelineStepper events={events} status={status} maxRetries={config.max_repair_attempts} />
+              <PipelineStepper events={events} status={status} engine={snapshot?.engine || engine} cached={Boolean(snapshot?.cached)} />
             )}
 
             {wsFeed.length > 0 && <AuditProgress messages={wsFeed} status={status} />}
 
-            <FindingsDashboard snapshot={snapshot} maxRetries={config.max_repair_attempts} />
+            <FindingsDashboard snapshot={snapshot} />
 
             {snapshot && (
               <ApprovalPanel
@@ -453,7 +408,7 @@ export default function App() {
         )}
 
         <footer className="pb-8 text-center text-xs text-slate-400">
-          LangGraph · Gemini · FastAPI · React · PostgreSQL history. Drafts are AI-generated and are not legal advice.
+          LangGraph · Gemini · FastAPI · React · PostgreSQL history. Drafts are AI-generated or deterministically assembled and are not legal advice.
         </footer>
       </main>
     </div>

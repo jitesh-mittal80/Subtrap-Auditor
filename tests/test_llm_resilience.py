@@ -260,13 +260,15 @@ def test_healthy_primary_reports_model_used_only(tmp_path, monkeypatch):
     with client as c:
         c.headers.update(helpers.auth_headers(c))
         events = stream(c)
-    gem = [e for n, e in events if n == "node" and e["engine"] == "gemini"]
-    assert gem and all(e["model_used"] == PRIMARY and "fallback_used" not in e for e in gem)
-    assert set(log) == {PRIMARY}
     result = next(e for n, e in events if n == "result")
-    assert result["llm"]["model_used"] == PRIMARY and result["llm"]["models_used"] == [PRIMARY]
-    assert "fallback_used" not in result["llm"]
-    assert events[-1][0] == "status" and "fallback_used" not in events[-1][1]
+    assert result["engine"] == "llm" and result["model_used"] == PRIMARY  # clean provenance
+    assert set(log) == {PRIMARY}
+    assert events[-1][0] == "status"
+    status = events[-1][1]
+    assert status["engine"] == "llm" and status["model_used"] == PRIMARY
+    assert "fallback_used" not in status and "retries" not in status
+    for name, payload in events:  # runtime diagnostics stay out of every UI-facing payload
+        assert "fallback_used" not in payload and "retries" not in payload and "notes" not in payload and "llm" not in payload
 
 
 def test_overloaded_primary_surfaces_retryable_error_without_fallback(tmp_path, monkeypatch):
@@ -278,6 +280,7 @@ def test_overloaded_primary_surfaces_retryable_error_without_fallback(tmp_path, 
         err = events[-1][1]
         assert err["kind"] == "unavailable" and err["retryable"] is True
         assert "No fallback model" in err["message"] and PRIMARY in err["message"]
+        assert "llm" not in err and "retries" not in err
         assert len(log) == 3  # 3 attempts on the primary; the circuit breaker stops further calls
         snap = c.get(f"/api/audit/{err['thread_id']}").json()
         assert [e["node"] for e in snap["trace"]][0] == "ingest_parser"

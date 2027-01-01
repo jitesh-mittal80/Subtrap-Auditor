@@ -85,9 +85,12 @@ def auth_headers(client, username="alice", password="correct horse battery"):
     return {"Authorization": f"Bearer {token}"}
 
 
-def read_sse(client, text=TEXT, headers=None):
+def read_sse(client, text=TEXT, headers=None, engine=None, force_rerun=False):
     events, name = [], None
-    with client.stream("POST", "/api/audit/stream", json={"text": text}, headers=headers) as r:
+    payload = {"text": text, "force_rerun": force_rerun}
+    if engine:
+        payload["engine"] = engine
+    with client.stream("POST", "/api/audit/stream", json=payload, headers=headers) as r:
         assert r.status_code == 200
         for line in r.iter_lines():
             if line.startswith("event:"):

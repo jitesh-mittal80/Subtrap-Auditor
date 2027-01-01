@@ -13,13 +13,14 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 import sqlalchemy as sa
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 JSONCol = sa.JSON().with_variant(JSONB(), "postgresql")
 AUDIT_STATUSES = ("running", "paused_for_approval", "completed", "error")
+AUDIT_ENGINES = ("python", "llm")
 
 
 class Base(DeclarativeBase):
@@ -57,13 +58,40 @@ class AuditRun(Base):
         sa.Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
+    engine: Mapped[str] = mapped_column(String(16), nullable=False, default="llm", index=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="running", index=True)
     friction_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     risk_grade: Mapped[Optional[str]] = mapped_column(String(2), nullable=True)
     model_used: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    from_cache: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     severity_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONCol, nullable=False, default=dict)
     category_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONCol, nullable=False, default=dict)
     snapshot: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONCol, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class AuditCache(Base):
+    """Content-hash cache: identical (text, engine, ruleset, schema, model) inputs replay a stored report.
+
+    The key is the SHA-256 of the composite ``user|text_sha256|engine|ruleset_version|
+    schema_version|model_id`` string, so entries are user-scoped and never leak across accounts.
+    """
+
+    __tablename__ = "audit_cache"
+
+    key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    text_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    engine: Mapped[str] = mapped_column(String(16), nullable=False)
+    ruleset_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONCol, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
@@ -83,7 +111,7 @@ class AppSetting(Base):
 
 
 def default_database_url() -> str:
-    return os.getenv("DATABASE_URL", "postgresql+psycopg2://subtrap:subtrap@localhost:5432/subtrap")
+    return os.getenv("DATABASE_URL", "postgresql+psycopg://subtrap:subtrap@localhost:5432/subtrap")
 
 
 def make_engine(url):

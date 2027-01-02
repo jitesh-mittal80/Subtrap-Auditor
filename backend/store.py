@@ -37,11 +37,13 @@ def derive_title(text: str, limit: int = 120) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, engine: str, model: Optional[str] = None, from_cache: bool = False) -> None:
+def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, engine: str, model: Optional[str] = None, from_cache: bool = False, input_text: Optional[str] = None) -> None:
+    """Insert one audit run row. Persistence is keyed strictly by ``thread_id`` (unique);
+    ``title`` is display-only and never participates in lookups or upserts."""
     with session_factory() as session:
         session.add(AuditRun(
             thread_id=thread_id, user_id=user_id, title=title, engine=engine or "llm",
-            status="running", model_used=model, from_cache=from_cache,
+            status="running", model_used=model, from_cache=from_cache, input_text=input_text,
         ))
         session.commit()
 
@@ -56,9 +58,11 @@ def apply_snapshot_fields(row: AuditRun, snap: dict[str, Any]) -> None:
     row.severity_breakdown = snap.get("severity_breakdown") or {}
     row.category_breakdown = snap.get("category_breakdown") or {}
     row.snapshot = snap
+    # ``input_text`` is write-once at run creation; snapshot updates never touch it.
 
 
 def update_audit(session_factory, thread_id: str, snap: dict[str, Any]) -> None:
+    """Upsert report fields for exactly one run, selected by ``thread_id`` (never by title)."""
     with session_factory() as session:
         row = session.execute(select(AuditRun).where(AuditRun.thread_id == thread_id)).scalar_one_or_none()
         if row is None:

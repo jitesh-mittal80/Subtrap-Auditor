@@ -180,7 +180,9 @@ function ClaimsDrawer({ snapshot }) {
   return (
     <div className="animate-fade-up space-y-5 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
       <p className="text-sm text-slate-500">
-        Every quote is grounded against your document. Shifted citations are snapped to the true source span;
+        Every quote is grounded against your document. {snapshot.engine === "python"
+          ? "Deterministic snapping repairs shifted citations"
+          : "The Gemini LLM citation-repair step re-quotes shifted citations"};
         anything unrecoverable is flagged ungrounded and never reaches the score.
       </p>
 

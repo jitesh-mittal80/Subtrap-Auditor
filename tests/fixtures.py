@@ -1,8 +1,14 @@
 """Offline test documents (never exposed through the product API).
 
-These payloads exist only so the parser, DOM-signal extraction and graph tests
-have realistic HTML / plain-text inputs. They are deliberately not shipped as
-demo "samples" or audit categories in the application itself.
+These payloads exist only so the parser, DOM-signal extraction, graph and deterministic
+scoring tests have realistic HTML / plain-text inputs. They are deliberately not shipped
+as demo "samples" or audit categories in the application itself.
+
+Deterministic-scoring fixtures:
+- ``TRAP_CHECKOUT_HTML`` / ``HIGH_FRICTION_TERMS_TEXT``  -> trap-heavy positives
+- ``MODERATE_TERMS_TEXT``                               -> mixed mid-risk policy
+- ``TRANSPARENT_POLICY_TEXT`` / ``NORTHSTAR_NOTES_TEXT``
+  / ``AMAZON_PRIVACY_NOTICE_TEXT``                      -> clean / negative controls
 """
 
 TRAP_CHECKOUT_HTML = """<!DOCTYPE html>
@@ -67,6 +73,18 @@ IronPeak may share your personal information, including check-in history, biomet
 YOU AGREE THAT ALL DISPUTES WILL BE RESOLVED SOLELY BY BINDING INDIVIDUAL ARBITRATION. YOU WAIVE YOUR RIGHT TO A JURY TRIAL AND TO PARTICIPATE IN ANY CLASS ACTION.
 """
 
+MODERATE_TERMS_TEXT = """HILLTOP CLOUD - SUBSCRIPTION TERMS
+
+1. Plans and Billing
+The Starter plan costs $12 per month, shown at checkout before you pay. Your plan renews at the same price and you can cancel at any time from your account settings.
+
+2. Trial Add-ons
+The optional Backup Boost extra costs $3 per month and is never selected by default; you must switch it on yourself. If you enable it, the add-on charge for the current period is non-refundable once billed.
+
+3. Decline Wording
+The downgrade dialog offers: "No thanks, I don't want extra storage."
+"""
+
 TRANSPARENT_POLICY_TEXT = """PAPERTRAIL NOTES - SUBSCRIPTION & PRIVACY POLICY
 
 1. Free Trial
@@ -89,4 +107,46 @@ We do not sell your personal data and we do not share it with advertisers. You c
 
 7. Disputes
 If we cannot resolve a complaint together, you may bring it in the courts of your home jurisdiction. We do not require arbitration and we do not restrict class actions.
+"""
+
+NORTHSTAR_NOTES_TEXT = """NORTHSTAR NOTES - SUBSCRIPTION & PRIVACY POLICY
+
+1. Plans
+Northstar Notes offers a Free plan and a Pro plan at $9 per month or $90 per year. Every price is displayed at checkout before payment, and the price you see is the price you keep for as long as you remain subscribed.
+
+2. Renewals and Reminders
+Paid plans continue at the same rate until you choose to stop them. We send a reminder email seven days before each yearly billing date, and a receipt after every charge. Changing or stopping your plan takes one click in Settings > Billing and applies to all future billing.
+
+3. Trials
+The 14-day Pro trial requires no card. When it ends, your workspace stays on the Free plan with your notes intact; nothing is charged unless you actively enter payment details and confirm the Pro plan.
+
+4. Cancellation and Refunds
+Cancel anytime from the browser or mobile app; access continues until the end of the paid period. If you ever feel a charge was unclear, contact support and we will review it; approved adjustments are returned to your original payment method within five business days.
+
+5. Optional Features
+Extras such as Extended History or Shared Workspaces are off by default. Each shows its own price and an explicit enable control, and can be turned off at any time.
+
+6. Your Information
+We use your account information to run the service, keep a security log, and answer support requests. We do not sell your personal information, and we do not share it with advertising networks. You can export every note and delete your account from Settings > Privacy; deletion completes within thirty days.
+
+7. Disputes
+Complaints go first to our support team, then to your local consumer authority or courts; we do not require arbitration, waive jury rights, or limit class remedies.
+"""
+
+AMAZON_PRIVACY_NOTICE_TEXT = """AMAZON PRIVACY NOTICE (EXCERPT - SUMMARY FOR TESTING)
+
+How We Use Your Information
+We use the information you provide to process orders, deliver packages, prevent fraud, provide customer support, and improve our services. Order history supports warranty claims and recommendations you can turn off in Your Preferences.
+
+Choices You Control
+You can review and update your account details, manage communication preferences, download a copy of your data, or request deletion through Your Privacy Dashboard. Two-step verification and device lists help you secure your account.
+
+Sharing
+We share order information with carriers and payment processors solely to complete your transactions, and with service providers under contract who use it only on our instructions. We do not sell your personal information. Where a promotion is co-branded, you are told before checkout and can opt out of future co-branded marketing.
+
+Subscriptions and Billing
+Subscribe & Save items show the schedule and total before the first shipment. You can skip a delivery, change the quantity, or stop the subscription from Your Memberships & Subscriptions page; changes apply to future shipments immediately. Every renewal receipt itemizes the charge, and subscriptions you stopped are never charged again.
+
+Children's Privacy and Contacts
+We do not knowingly collect information from children under the stated minimum age without verified parental consent. Our privacy contact form and postal address are listed for questions; consumer authorities can also be reached through their own public channels.
 """

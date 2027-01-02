@@ -48,6 +48,13 @@ export default function App() {
   const [events, setEvents] = useState([]);
   const [snapshot, setSnapshot] = useState(null);
   const [notices, setNotices] = useState([]);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("subtrap-sidebar") === "collapsed";
+    } catch {
+      return false;
+    }
+  });
   // idle | running | paused_for_approval | completed | error | interrupted
   const [status, setStatus] = useState("idle");
   const [error, setError] = useState(null);
@@ -63,10 +70,11 @@ export default function App() {
     document.documentElement.classList.toggle("dark", dark);
     try {
       localStorage.setItem("subtrap-theme", dark ? "dark" : "light");
+      localStorage.setItem("subtrap-sidebar", sidebarCollapsed ? "collapsed" : "expanded");
     } catch {
       /* storage unavailable */
     }
-  }, [dark]);
+  }, [dark, sidebarCollapsed]);
 
   const refreshConfig = useCallback(() => {
     getConfig()
@@ -138,9 +146,14 @@ export default function App() {
     const existing = new URLSearchParams(window.location.search).get("thread");
     if (!existing) return;
     getAuditDetail(existing)
-      .then(({ snapshot: snap }) => {
-        if (snap) applySnapshot(snap);
-        else throw new Error("missing");
+      .then((detail) => {
+        const snap = detail.snapshot;
+        if (snap) {
+          applySnapshot(snap);
+          if (typeof detail.input_text === "string") setText(detail.input_text);
+        } else {
+          throw new Error("missing");
+        }
       })
       .catch(() => {
         setThreadParam(null);
@@ -264,6 +277,7 @@ export default function App() {
 
   const onNewAudit = () => {
     setView("audit");
+    setText(""); // fresh audit starts empty: no leftover draft or history-loaded input
     reset();
     window.scrollTo({ top: 0 });
   };
@@ -273,10 +287,14 @@ export default function App() {
     setStatus("idle");
     setError(null);
     try {
-      const { snapshot: snap } = await getAuditDetail(tid);
+      const detail = await getAuditDetail(tid);
+      const snap = detail.snapshot;
       if (snap) {
         applySnapshot(snap);
         setThreadParam(tid);
+        // Restore this exact run's full stored input (thread-keyed). Legacy rows
+        // without stored input leave the current textarea untouched.
+        if (typeof detail.input_text === "string") setText(detail.input_text);
         window.scrollTo({ top: 0 });
       }
     } catch (e) {
@@ -336,6 +354,8 @@ export default function App() {
         geminiEnabled={config.gemini_enabled}
         dark={dark}
         onToggleDark={() => setDark(!dark)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => setSidebarCollapsed((c) => !c)}
       />
 
       <main className="min-w-0 flex-1 space-y-6 px-4 py-6 lg:px-8">

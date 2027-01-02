@@ -59,6 +59,7 @@ class AuditRun(Base):
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     engine: Mapped[str] = mapped_column(String(16), nullable=False, default="llm", index=True)
+    input_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # full raw input for this run
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="running", index=True)
     friction_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     risk_grade: Mapped[Optional[str]] = mapped_column(String(2), nullable=True)

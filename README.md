@@ -41,6 +41,19 @@ Selection surfaces:
 When Gemini AI assistance is disabled, deterministic scoring is unaffected: the `python` engine still produces
 findings, Consumer Friction Score and A–F grade end-to-end.
 
+### Product surface around audits
+
+- **Accounts**: signup / login / logout / current-user with bcrypt hashes and JWTs; protected routes resolve
+  the user from the verified token only.
+- **Audit history** (PostgreSQL): each run persists a row — title, engine, status, friction score, risk grade,
+  model, full input text (`audits.input_text`) — plus the complete report snapshot as JSONB. Persistence,
+  retrieval and UI state are keyed strictly by `thread_id`, scoped to the owning user; identical or renamed
+  titles can never overwrite or swap scores, and other users' threads are indistinguishable from missing ones.
+- **Sidebar**: collapsible (ARIA-wired toggle; the collapsed rail keeps New Audit / Auditor / Settings /
+  Logout; the preference survives reloads), lists your paginated history, exposes Settings and profile, and
+  logs you out. Clicking a history entry reopens that run's report and repopulates the input box with the
+  run's exact stored input text; **New Audit** clears the textarea completely so a fresh audit starts empty.
+
 ## Runtime diagnostics removed from the UI / API responses
 
 The frontend no longer renders a "Runtime details" panel or any runtime diagnostic widgets — no timings,
@@ -117,7 +130,7 @@ flowchart TD
 | `audit_planner` / `clause_investigator` | Gemini (`llm` engine only) | 4–6 prioritised checks; structured findings over the taxonomy, chunked for long documents |
 | `deterministic_investigator` | Python (`python` engine only) | Rule/regex + DOM-signal findings whose quotes are sliced directly from the cleaned source |
 | `quote_verifier` | **Python (both engines)** | Strict enum validation, canonical normalization, exact/fuzzy grounding (≥ 92) with snapping to the true span and a deterministic `start_offset` |
-| `citation_repair` | Python snapping + Gemini relocation (`llm`), deterministic snapping (`python`) | Runs unconditionally whenever verification rejects a quote: normalizes the citation, repairs fuzzy/offset-shifted quotes, or flags the claim ungrounded and drops it. Capped at 2 passes; a failing repair call degrades to drop, never aborts the audit |
+| `citation_repair` | Gemini LLM relocation (`llm` engine) / deterministic snapping (`python` engine) | Runs unconditionally whenever verification rejects a quote: normalizes the citation, repairs fuzzy/offset-shifted quotes, or flags the claim ungrounded and drops it. Capped at 2 passes; a failing repair call degrades to drop, never aborts the audit |
 | `risk_scorer` | Python | Weighted, saturating Friction Score + grade from verified findings only |
 | `human_approval_gate` | LangGraph | `interrupt()` with verified findings; resumes with selected ids + action type |
 | `action_drafter` | Template (`python`) / Gemini (`llm`) | Cancellation/refund email, GDPR/CCPA opt-out, or regulator complaint summary quoting verified text; every selected quote is guaranteed to appear |
@@ -138,7 +151,11 @@ flowchart TD
   re-execute the pipeline — the fresh result overwrites the cache entry. Bumping
   `RULESET_VERSION` / `SCHEMA_VERSION` invalidates every stored result.
 - **Provenance**: snapshots/history carry `engine`, `model_used` (LLM runs) and `cached` — clean, auditable
-  metadata with no Gemini 3.x sampling kwargs involved anywhere.
+  metadata with no Gemini 3.x sampling kwargs involved anywhere. Friction scores, risk grades and every report
+  upsert are selected by `thread_id` (unique per run, owner-scoped); `title` is display-only metadata.
+- **Full-input persistence**: each audit row stores the complete raw input (`audits.input_text`, migration
+  `003_input_text.sql`). `GET /api/audits/{thread_id}` returns it as `input_text` so history selection restores
+  the exact run's text; rows created before the migration return `null` and remain fully readable.
 
 ## Setup
 
@@ -161,6 +178,7 @@ Apply migrations (optional for fresh databases — the app provisions the schema
 ```bash
 psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/001_init.sql
 psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/002_engine_and_cache.sql
+psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/003_input_text.sql
 ```
 
 Configure and test:
@@ -227,7 +245,7 @@ Full contract with request/response shapes, error codes, the SSE event list and 
 | `GET /api/config` | Public capabilities incl. `gemini_enabled`, selectable `engines`, ruleset/schema versions |
 | `POST /api/settings/gemini` | Authenticated runtime toggle for Gemini functionality |
 | `POST /api/audit/stream` | Start an audit for the selected engine; SSE progress + final snapshot (auth required) |
-| `GET /api/audits` · `GET /api/audits/{thread_id}` | Paginated history + persisted full reports (owner-scoped, engine recorded) |
+| `GET /api/audits` · `GET /api/audits/{thread_id}` | Paginated history + persisted full reports (owner-scoped, engine recorded); the detail response also returns the run's full `input_text` for textarea restoration (`null` on legacy rows) |
 | `GET /api/audit/{thread_id}` | Live/checkpointed snapshot for recovery |
 | `POST /api/audit/{thread_id}/approve` | Human approval resume / drafting retry (works for cached threads too) |
 | `WS /api/ws/audits?token=…&thread_id=…` | Authenticated, owner-scoped live progress (replayed for late joiners) |
@@ -261,6 +279,9 @@ Full contract with request/response shapes, error codes, the SSE event list and 
 
 ## Testing
 
+Full commands, targeted regression invocations and the manual UI smoke checklist live in
+**[docs/TESTING.md](docs/TESTING.md)**. Quick start:
+
 ```bash
 pytest -q
 # Windows, restricted temp dir:
@@ -275,6 +296,9 @@ pytest -q
 | `tests/test_api.py` | SSE flow incl. pause → approve → notice, config contract (engines present; no fallback fields), auth-required audit routes, history listing |
 | `tests/test_api_reliability.py` | SSE error events, partial-state recovery, retrying a failed draft, repaired/rejected claim snapshots incl. `retry_count` bookkeeping |
 | `tests/test_auth_settings_ws.py` | Signup/login/me, bcrypt hash storage, duplicate/weak-input rejection, ownership isolation, history persistence across simulated restarts, pagination, Gemini toggle enforcement + restart persistence, missing server key rejection, WebSocket replay/auth/ownership/malformed-thread handling |
+| `tests/test_regression_engine_scoring.py` | Deterministic `python` scoring variation (clean Northstar/Amazon/transparent fixtures score 0/A; trap-heavy ≥ 60 across categories; mixed in between), cache-key isolation (text/engine/model/user + `force_rerun` bypass), engine-accurate node badges (rule-based investigator only on `python`; Gemini investigator; **Gemini LLM** citation repair on `llm`), and python-engine citation-repair execution on shifted/unrecoverable quotes |
+| `tests/test_regression_history_threads.py` | `thread_id`-keyed friction/risk isolation for two runs sharing one title (approve one, the other stays untouched), direct store upsert targeting only the requested thread row, full input-text persistence/restoration per thread (including cached replays), and legacy rows without `input_text` returning `null` details |
+| `tests/test_ui_contract_smoke.py` | UI contract smoke checks: New Audit clears the textarea, history selection restores `input_text`, collapsible sidebar ARIA wiring + persisted state, and engine-accurate stepper labels (rule-based investigator / Gemini investigator / citation repair Gemini LLM vs Python) |
 
 All tests run offline with scripted LLM clients and throwaway SQLite stores (JSON columns degrade to `sa.JSON`
 outside PostgreSQL; production uses JSONB).
@@ -293,7 +317,7 @@ subtrap-auditor/
 │   ├── llm.py                     # Retry/backoff client for the configured Gemini model only
 │   └── schemas.py                 # Pydantic request/response models (provenance, no runtime debug)
 ├── frontend/                      # Vite + React + Tailwind (auth page, sidebar shell, engine selector)
-├── scripts/migrations/            # 001_init.sql · 002_engine_and_cache.sql (PostgreSQL DDL)
+├── scripts/migrations/            # 001_init.sql · 002_engine_and_cache.sql · 003_input_text.sql
 ├── src/                           # core engine: state, parser, verifier (canonical/repair), graph (engines)
 ├── tests/                         # offline engine + API + auth/history/WS tests (fixtures.py)
 └── docs/API.md                    # HTTP + WebSocket contract

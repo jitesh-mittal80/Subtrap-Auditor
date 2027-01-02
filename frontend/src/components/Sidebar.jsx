@@ -28,22 +28,62 @@ function fmtDate(iso) {
   }
 }
 
-/** Persistent app sidebar: identity, new audit, paginated history, settings, profile, logout. */
+/** Persistent, collapsible app sidebar: identity, new audit, history, settings, profile, logout. */
 export default function Sidebar({
   user, view, onView, onNewAudit, history, onRefreshHistory, onOpenAudit, onLogout,
-  activeThread, geminiEnabled, dark, onToggleDark,
+  activeThread, geminiEnabled, dark, onToggleDark, collapsed = false, onToggleCollapsed,
 }) {
   const { items = [], total = 0, loading, error } = history;
   const canLoadMore = items.length < total;
 
-  return (
-    <aside className="flex h-full w-full flex-col gap-4 border-r border-slate-200 bg-white px-4 py-4 dark:border-slate-800 dark:bg-slate-900 lg:w-72">
-      <div className="flex items-center gap-3">
+  if (collapsed) {
+    return (
+      <aside id="app-sidebar" className="flex h-full w-14 shrink-0 flex-col items-center gap-3 border-r border-slate-200 bg-white py-4 dark:border-slate-800 dark:bg-slate-900">
         <span className="text-2xl" aria-hidden>🪤</span>
-        <div className="min-w-0">
-          <div className="truncate text-base font-extrabold leading-tight">SubTrap Auditor</div>
-          <div className="truncate text-xs text-slate-500">Subscription trap auditing</div>
+        <button type="button" className="btn btn-primary !px-2" onClick={onNewAudit} title="New audit" aria-label="New audit">＋</button>
+        <button type="button" className={`btn !px-2 ${view === "audit" ? "btn-primary" : "btn-ghost"}`} onClick={() => onView("audit")} title="Auditor" aria-label="Open auditor" aria-current={view === "audit" ? "page" : undefined}>🧭</button>
+        <button type="button" className={`btn !px-2 ${view === "settings" ? "btn-primary" : "btn-ghost"}`} onClick={() => onView("settings")} title="Settings" aria-label="Open settings" aria-current={view === "settings" ? "page" : undefined}>⚙️</button>
+        <button type="button" className="btn btn-ghost !px-2" onClick={onLogout} title="Logout" aria-label="Log out">⏻</button>
+        <div className="mt-auto flex flex-col items-center gap-2">
+          <span className={`h-2 w-2 rounded-full ${geminiEnabled ? "bg-emerald-500" : "bg-slate-400"}`} title={`Gemini AI is ${geminiEnabled ? "ON" : "OFF"} (server setting)`} aria-hidden />
+          <button type="button" className="btn btn-ghost !px-2" onClick={onToggleDark} title="Toggle theme" aria-label="Toggle dark mode">{dark ? "☀️" : "🌙"}</button>
+          <button
+            type="button"
+            className="btn btn-ghost !px-2"
+            onClick={onToggleCollapsed}
+            aria-label="Expand sidebar"
+            aria-expanded={false}
+            aria-controls="app-sidebar"
+            title="Expand sidebar"
+          >
+            »
+          </button>
         </div>
+      </aside>
+    );
+  }
+
+  return (
+    <aside id="app-sidebar" className="flex h-full w-full flex-col gap-4 border-r border-slate-200 bg-white px-4 py-4 dark:border-slate-800 dark:bg-slate-900 lg:w-72">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="text-2xl" aria-hidden>🪤</span>
+          <div className="min-w-0">
+            <div className="truncate text-base font-extrabold leading-tight">SubTrap Auditor</div>
+            <div className="truncate text-xs text-slate-500">Subscription trap auditing</div>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn btn-ghost !px-2 !py-1 text-xs"
+          onClick={onToggleCollapsed}
+          aria-label="Collapse sidebar"
+          aria-expanded
+          aria-controls="app-sidebar"
+          title="Collapse sidebar"
+        >
+          «
+        </button>
       </div>
 
       <button
@@ -121,6 +161,9 @@ export default function Sidebar({
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${STATUS_STYLE[h.status] || STATUS_STYLE.running}`}>
                   {STATUS_LABEL[h.status] || h.status}
+                </span>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${h.engine === "python" ? "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300" : "bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300"}`}>
+                  {h.engine === "python" ? "Python" : "Gemini"}
                 </span>
                 {h.risk_grade && (
                   <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${GRADE_STYLE[h.risk_grade] || GRADE_STYLE.C}`}>

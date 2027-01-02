@@ -105,11 +105,26 @@ NODE_ENGINE = {
     "deterministic_investigator": "deterministic",
     "clause_investigator": "gemini",
     "quote_verifier": "deterministic",
-    "citation_repair": "deterministic",
+    "citation_repair": "gemini",  # label reflects the LLM relocation step; python runs snap deterministically
     "risk_scorer": "deterministic",
     "human_approval_gate": "human",
     "action_drafter": "gemini",
 }
+
+
+def node_engine_for(node: str, engine: str) -> str:
+    """Engine-accurate badge for a pipeline stage.
+
+    ``citation_repair`` is presented as the Gemini LLM relocation step for ``llm`` runs and
+    as deterministic snapping for ``python`` runs; ``action_drafter`` likewise. Investigator
+    stages only ever appear for their own engine (the graph routes on ``engine``), so their
+    labels can never leak across engines.
+    """
+    if node == "citation_repair":
+        return "gemini" if engine == ENGINE_LLM else "deterministic"
+    if node == "action_drafter":
+        return "gemini" if engine == ENGINE_LLM else "deterministic"
+    return NODE_ENGINE.get(node, "deterministic")
 PROGRESS_LABELS = {
     "ingest_parser": "Parsing input and extracting DOM signals",
     "audit_planner": "Planning targeted audit checks",
@@ -232,18 +247,21 @@ async def load_snapshot(graph: Any, thread_id: str) -> Optional[dict[str, Any]]:
     return AuditSnapshot(**data).model_dump()
 
 
-def node_event(node: str, update: Optional[dict[str, Any]]) -> dict[str, Any]:
+def node_event(node: str, update: Optional[dict[str, Any]], engine: str = ENGINE_LLM) -> dict[str, Any]:
     """Convert a LangGraph ``updates`` chunk into a compact progress payload.
 
     Only user-meaningful stage information is included; runtime diagnostics
-    (model/retry metadata, worker internals) stay server-side.
+    (model/retry metadata, worker internals) stay server-side. Stage badges are
+    engine-accurate: the rule-based investigator only appears on ``python`` runs,
+    the Gemini investigator only on ``llm`` runs, and citation repair is labelled
+    Gemini LLM for ``llm`` runs / deterministic snapping for ``python`` runs.
     """
     update = update or {}
     events = update.get("trace") or []
     last = events[-1] if events else {}
     evt: dict[str, Any] = {
         "node": node,
-        "engine": NODE_ENGINE.get(node, "deterministic"),
+        "engine": node_engine_for(node, engine),
         "detail": last.get("detail", "completed"),
         "level": last.get("level", "info"),
     }
@@ -481,7 +499,7 @@ def create_app(
                 consumed += len(calls)
                 for node, update in chunk.items():
                     if node != "__interrupt__":
-                        hub.publish(thread_id, {"event": "node", "data": node_event(node, update)})
+                        hub.publish(thread_id, {"event": "node", "data": node_event(node, update, engine)})
 
             snap = await load_snapshot(graph, thread_id)
             if snap is None:
@@ -568,7 +586,7 @@ def create_app(
             }
             await asyncio.to_thread(
                 create_audit, request.app.state.session_factory, user.id, thread_id, title, engine,
-                snap.get("model_used"), True,
+                snap.get("model_used"), True, body.text,
             )
             await asyncio.to_thread(update_audit, request.app.state.session_factory, thread_id, snap)  # persist the paused report row
             hub.publish(thread_id, {"event": "thread", "data": {"thread_id": thread_id, "engine": engine}})
@@ -584,7 +602,7 @@ def create_app(
         else:
             await asyncio.to_thread(
                 create_audit, request.app.state.session_factory, user.id, thread_id, title, engine,
-                settings.model if engine == ENGINE_LLM else None, False,
+                settings.model if engine == ENGINE_LLM else None, False, body.text,
             )
             task = asyncio.create_task(run_audit_task(request.app, thread_id, body.text, settings, engine, user.id, text_sha))
             request.app.state.tasks[thread_id] = task
@@ -642,7 +660,8 @@ def create_app(
         else:
             snap["model_used"] = snap.get("model_used") or row.model_used
             await asyncio.to_thread(update_audit, request.app.state.session_factory, thread_id, snap)
-        return AuditDetailResponse(item=history_item(row), snapshot=snap)
+        # Full input text for this exact run (thread-keyed); legacy rows may return null.
+        return AuditDetailResponse(item=history_item(row), snapshot=snap, input_text=row.input_text)
 
     @app.get("/api/audit/{thread_id}", response_model=AuditSnapshot)
     async def get_audit(

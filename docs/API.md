@@ -37,12 +37,16 @@ Gemini-dependent call with `409 {"detail": "... disabled ..."}`. Deterministic b
 cancelling an approval stays allowed. No fallback model exists.
 
 ## Audits (authenticated)
+Audit rows live in PostgreSQL (`scripts/migrations/001_init.sql`, `002_engine_and_cache.sql`,
+`003_input_text.sql`). Friction score and risk grade are stored on the `thread_id`-unique row and
+are never looked up or upserted by title; `input_text` persists each run's full raw input.
+
 
 | Method & path | Purpose |
 |---|---|
 | `POST /api/audit/stream` | Body `{text, engine, model?, force_rerun?}`. `engine` is `"python"` (deterministic rules/DOM pipeline — no Gemini calls, runs while Gemini AI is disabled) or `"llm"` (Gemini-assisted pipeline). Identical `(text, engine, model)` inputs replay the stored report from the content-hash cache unless `force_rerun: true`; the served snapshot then carries `"cached": true`. Streams SSE (below). `400` when an `llm` run has no server key; `409` when an `llm` run is attempted while Gemini is disabled; `401` unauthenticated; `422` blank text |
-| `GET /api/audits?limit=10&offset=0` | The caller's audit history: `{items: [{thread_id, title, engine, status, friction_score, risk_grade, model_used, from_cache, created_at, updated_at, severity_breakdown, category_breakdown}], total, limit, offset}` |
-| `GET /api/audits/{thread_id}` | `{item: <history row>, snapshot: <full AuditSnapshot | null>}` — persisted report for revisiting results |
+| `GET /api/audits?limit=10&offset=0` | The caller's audit history: `{items: [{thread_id, title, engine, status, friction_score, risk_grade, model_used, from_cache, created_at, updated_at, severity_breakdown, category_breakdown}], total, limit, offset}`. Scores/grades are stored and served per `thread_id`; titles are display-only |
+| `GET /api/audits/{thread_id}` | `{item: <history row>, snapshot: <full AuditSnapshot | null>, input_text: <full raw input for this thread_id | null>}` — persisted report for revisiting results; `input_text` restores the audit form for that exact run (legacy pre-migration rows return `null`) |
 | `GET /api/audit/{thread_id}` | Live/checkpointed `AuditSnapshot` (page-refresh recovery path) |
 | `POST /api/audit/{thread_id}/approve` | Body `{selected_ids, action_type, sender_name?, company_name?, cancelled?}` or `{cancelled: true}`. Resumes the graph (`Command(resume=…)`); retries a previously failed drafting step with the saved approval. `404` unknown/foreign thread, `409` not awaiting approval, `422` bad ids, `502` LLM failure, `504` timeout |
 
@@ -64,7 +68,7 @@ Frames are `event: <name>` + `data: <json>`:
 
 1. `thread` → `{thread_id, engine}`
 2. `notice` → `{level, message}` (long-input budgeting; repeatable)
-3. `node` → `{node, engine, detail, level, verified?, rejected?, repaired?}` — one per completed audit stage; a `deterministic_investigator` node replaces the planner/investigator pair on `python` runs
+3. `node` → `{node, engine, detail, level, verified?, rejected?, repaired?}` — one per completed audit stage. Stages are engine-accurate: a `python` run emits `deterministic_investigator` (never `audit_planner` / `clause_investigator`), an `llm` run emits the Gemini planner/investigator pair (never the rule-based investigator), and `citation_repair` carries the **Gemini LLM** badge on `llm` runs (deterministic badge on `python` runs)
 4. `result` → full `AuditSnapshot` (includes `engine`, `model_used`, `cached`)
 5. exactly one terminal event: `status` → `{thread_id, status, engine, verified, rejected, repaired, model_used, cached?}` **or** `error` → `{message, kind (unavailable|auth|request|timeout|llm|internal), retryable, thread_id}`
 

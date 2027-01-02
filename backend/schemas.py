@@ -138,10 +138,11 @@ class AuditHistoryResponse(BaseModel):
 
 
 class AuditDetailResponse(BaseModel):
-    """History entry plus its full persisted report."""
+    """History entry plus its full persisted report and the run's complete input text."""
 
     item: AuditHistoryItem
     snapshot: Optional[AuditSnapshot] = None
+    input_text: Optional[str] = Field(default=None, description="Full raw input stored for this thread_id; null for legacy rows.")
 
 
 class GeminiToggleRequest(BaseModel):

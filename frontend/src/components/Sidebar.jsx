@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 
 const STATUS_STYLE = {
   running: "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
@@ -28,7 +28,11 @@ function fmtDate(iso) {
   }
 }
 
-/** Persistent app sidebar: identity, new audit, paginated history, settings, profile, logout. */
+/**
+ * Persistent app sidebar: identity, new audit, paginated history, settings, profile, logout.
+ * The sidebar is collapsible on all viewports via a toggle button (keyboard accessible).
+ * Collapsed state collapses to a slim rail showing only the toggle button.
+ */
 export default function Sidebar({
   user, view, onView, onNewAudit, history, onRefreshHistory, onOpenAudit, onLogout,
   activeThread, geminiEnabled, dark, onToggleDark,
@@ -36,14 +40,66 @@ export default function Sidebar({
   const { items = [], total = 0, loading, error } = history;
   const canLoadMore = items.length < total;
 
+  // Track collapsed state locally — survives audits but resets on full reload.
+  const [collapsed, setCollapsed] = useState(false);
+
+  const toggleCollapsed = () => setCollapsed((c) => !c);
+
+  // Collapsed: a slim 48px-wide rail with only the toggle arrow visible.
+  if (collapsed) {
+    return (
+      <aside
+        className="relative flex h-full w-12 flex-shrink-0 flex-col items-center border-r border-slate-200 bg-white py-4 dark:border-slate-800 dark:bg-slate-900"
+        aria-label="Sidebar (collapsed)"
+      >
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-300"
+          aria-label="Expand sidebar"
+          aria-expanded="false"
+          aria-controls="sidebar-panel"
+        >
+          {/* Right-pointing chevron */}
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5" aria-hidden="true">
+            <path fillRule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clipRule="evenodd" />
+          </svg>
+        </button>
+
+        {/* Active-thread indicator dot */}
+        {activeThread && (
+          <span className="mt-2 h-2 w-2 rounded-full bg-indigo-500" aria-hidden title="Active audit" />
+        )}
+      </aside>
+    );
+  }
+
   return (
-    <aside className="flex h-full w-full flex-col gap-4 border-r border-slate-200 bg-white px-4 py-4 dark:border-slate-800 dark:bg-slate-900 lg:w-72">
+    <aside
+      id="sidebar-panel"
+      className="flex h-full w-full flex-col gap-4 border-r border-slate-200 bg-white px-4 py-4 dark:border-slate-800 dark:bg-slate-900 lg:w-72"
+      aria-label="Sidebar"
+    >
+      {/* Header row with logo + collapse toggle */}
       <div className="flex items-center gap-3">
         <span className="text-2xl" aria-hidden>🪤</span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="truncate text-base font-extrabold leading-tight">SubTrap Auditor</div>
           <div className="truncate text-xs text-slate-500">Subscription trap auditing</div>
         </div>
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          className="ml-auto flex-shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-300"
+          aria-label="Collapse sidebar"
+          aria-expanded="true"
+          aria-controls="sidebar-panel"
+        >
+          {/* Left-pointing chevron */}
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5" aria-hidden="true">
+            <path fillRule="evenodd" d="M12.79 5.23a.75.75 0 01-.02 1.06L8.832 10l3.938 3.71a.75.75 0 11-1.04 1.08l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 011.06.02z" clipRule="evenodd" />
+          </svg>
+        </button>
       </div>
 
       <button
@@ -93,7 +149,7 @@ export default function Sidebar({
 
           {!loading && error && (
             <div role="alert" className="rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
-              <div className="font-semibold">Couldn’t load history</div>
+              <div className="font-semibold">Couldn't load history</div>
               <div className="mt-1 break-words">{error}</div>
               <button type="button" className="btn btn-ghost mt-2 !px-2 !py-1 text-xs" onClick={onRefreshHistory}>Retry</button>
             </div>

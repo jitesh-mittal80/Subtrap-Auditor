@@ -265,6 +265,7 @@ export default function App() {
   const onNewAudit = () => {
     setView("audit");
     reset();
+    setText("");            // clear the input box so the new audit starts blank
     window.scrollTo({ top: 0 });
   };
 
@@ -273,10 +274,16 @@ export default function App() {
     setStatus("idle");
     setError(null);
     try {
-      const { snapshot: snap } = await getAuditDetail(tid);
+      const { snapshot: snap, item } = await getAuditDetail(tid);
       if (snap) {
         applySnapshot(snap);
         setThreadParam(tid);
+        // Restore the input text from history so the user sees what was audited.
+        // item.full_input_text is the authoritative DB column; snap.full_input_text
+        // is a fallback from the embedded snapshot (same value for new runs).
+        // Legacy rows (created before v2.2) have null: leave the textarea as-is.
+        const restoredText = item?.full_input_text || snap.full_input_text || null;
+        if (restoredText) setText(restoredText);
         window.scrollTo({ top: 0 });
       }
     } catch (e) {

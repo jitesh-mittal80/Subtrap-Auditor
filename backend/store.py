@@ -37,11 +37,12 @@ def derive_title(text: str, limit: int = 120) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, engine: str, model: Optional[str] = None, from_cache: bool = False) -> None:
+def create_audit(session_factory, user_id: uuid.UUID, thread_id: str, title: str, engine: str, model: Optional[str] = None, from_cache: bool = False, full_input_text: Optional[str] = None) -> None:
     with session_factory() as session:
         session.add(AuditRun(
             thread_id=thread_id, user_id=user_id, title=title, engine=engine or "llm",
             status="running", model_used=model, from_cache=from_cache,
+            full_input_text=full_input_text,
         ))
         session.commit()
 
@@ -120,6 +121,7 @@ def history_item(row: AuditRun) -> dict[str, Any]:
         "updated_at": row.updated_at.isoformat(),
         "severity_breakdown": row.severity_breakdown or {},
         "category_breakdown": row.category_breakdown or {},
+        "full_input_text": row.full_input_text,  # None for legacy rows; frontend falls back gracefully
     }
 
 

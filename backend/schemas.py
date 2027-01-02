@@ -74,6 +74,8 @@ class AuditSnapshot(BaseModel):
 
     Carries engine provenance (``engine``; ``model_used`` for LLM runs and
     ``cached`` for cache-served reports) but no runtime diagnostics.
+    ``full_input_text`` is the raw audit input text stored per run so history
+    can restore it when the user reopens a past audit.
     """
 
     thread_id: str
@@ -100,6 +102,7 @@ class AuditSnapshot(BaseModel):
     trace: list[dict[str, Any]] = Field(default_factory=list)
     model_used: Optional[str] = None
     cached: bool = Field(default=False, description="True when this report was served from the content-hash cache.")
+    full_input_text: Optional[str] = Field(default=None, description="Raw input text submitted for this audit run; restored when reopening a history entry.")
 
 
 class ApproveResponse(BaseModel):
@@ -126,6 +129,7 @@ class AuditHistoryItem(BaseModel):
     updated_at: str
     severity_breakdown: dict[str, int] = Field(default_factory=dict)
     category_breakdown: dict[str, int] = Field(default_factory=dict)
+    full_input_text: Optional[str] = Field(default=None, description="Raw input text stored at audit creation; restored on history selection.")
 
 
 class AuditHistoryResponse(BaseModel):

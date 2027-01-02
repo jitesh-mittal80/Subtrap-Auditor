@@ -197,6 +197,7 @@ _SNAPSHOT_KEYS = (
     "engine", "is_html", "error", "retry_count", "friction_score", "risk_grade", "severity_breakdown",
     "category_breakdown", "audit_plan", "dom_signals", "verified_findings", "rejected_findings",
     "rejection_log", "repaired_findings", "dropped_findings", "approval", "drafted_notice", "trace",
+    "full_input_text",
 )
 
 
@@ -560,7 +561,8 @@ def create_app(
         if cached_snapshot is not None:
             snap = dict(cached_snapshot)
             snap.update(thread_id=thread_id, engine=engine, cached=True, model_used=cached_snapshot.get("model_used"),
-                        status="paused_for_approval", next_nodes=[], approval=None, drafted_notice=None, retry_count=cached_snapshot.get("retry_count", 0))
+                        status="paused_for_approval", next_nodes=[], approval=None, drafted_notice=None, retry_count=cached_snapshot.get("retry_count", 0),
+                        full_input_text=body.text)
             snap["pending_approval"] = cached_snapshot.get("pending_approval") or {
                 "type": "approval_request",
                 "verified_findings": snap.get("verified_findings", []),
@@ -568,7 +570,7 @@ def create_app(
             }
             await asyncio.to_thread(
                 create_audit, request.app.state.session_factory, user.id, thread_id, title, engine,
-                snap.get("model_used"), True,
+                snap.get("model_used"), True, body.text,
             )
             await asyncio.to_thread(update_audit, request.app.state.session_factory, thread_id, snap)  # persist the paused report row
             hub.publish(thread_id, {"event": "thread", "data": {"thread_id": thread_id, "engine": engine}})
@@ -584,7 +586,7 @@ def create_app(
         else:
             await asyncio.to_thread(
                 create_audit, request.app.state.session_factory, user.id, thread_id, title, engine,
-                settings.model if engine == ENGINE_LLM else None, False,
+                settings.model if engine == ENGINE_LLM else None, False, body.text,
             )
             task = asyncio.create_task(run_audit_task(request.app, thread_id, body.text, settings, engine, user.id, text_sha))
             request.app.state.tasks[thread_id] = task
@@ -642,6 +644,10 @@ def create_app(
         else:
             snap["model_used"] = snap.get("model_used") or row.model_used
             await asyncio.to_thread(update_audit, request.app.state.session_factory, thread_id, snap)
+        # Back-fill full_input_text for older snapshots that pre-date the column:
+        # row.full_input_text is the authoritative source; snap value is secondary.
+        if snap is not None and not snap.get("full_input_text") and row.full_input_text:
+            snap["full_input_text"] = row.full_input_text
         return AuditDetailResponse(item=history_item(row), snapshot=snap)
 
     @app.get("/api/audit/{thread_id}", response_model=AuditSnapshot)

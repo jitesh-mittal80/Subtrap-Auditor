@@ -17,6 +17,21 @@ WebSocket**, **PostgreSQL (SQLAlchemy, `psycopg[binary]`)** for users / history 
 settings, **bcrypt + JWT (PyJWT)** authentication, **React (Vite) + Tailwind CSS** sidebar dashboard, plus the
 original Streamlit UI (server-side key only).
 
+## v2.2 feature highlights
+
+- **Precise deterministic scoring**: tightened text rules with negation awareness; clean policies
+  (TRANSPARENT_POLICY_TEXT / Northstar Notes) score grade A, trap-heavy policies score grade C+.
+- **Input text persistence**: the full raw input text is stored per audit run (`audits.full_input_text`).
+  Reopening any run from the History sidebar restores the exact text in the textarea — surviving reloads and
+  restarts. Legacy rows without the column return `null` gracefully.
+- **Collapsible sidebar**: a toggle button (ARIA-accessible, keyboard-friendly) collapses the sidebar to a
+  48 px rail and expands it back; the active audit and main content are preserved while collapsed.
+- **New Audit resets the input box**: clicking **＋ New audit** clears the textarea completely so the next
+  audit always starts fresh.
+- **Migration**: `scripts/migrations/003_full_input_text.sql` adds the `full_input_text` column. Apply it
+  to existing databases (see Setup). Cache entries are automatically invalidated by the bumped
+  `RULESET_VERSION` / `SCHEMA_VERSION`.
+
 ## User-selectable audit engine (`python` vs. `llm`)
 
 Every audit request carries an explicit engine choice — the app never silently substitutes one pipeline for
@@ -137,6 +152,10 @@ flowchart TD
   Tick **Force re-run (ignore the saved result)** in the UI or send `force_rerun: true` to bypass the cache and
   re-execute the pipeline — the fresh result overwrites the cache entry. Bumping
   `RULESET_VERSION` / `SCHEMA_VERSION` invalidates every stored result.
+- **Precision scoring (v2.2)**: the six `_TEXT_RULES` in `src/graph.py` are context- and
+  negation-aware so clean policies (e.g. "We do not sell your personal data", "never selected by
+  default") score grade A/B while trap-heavy policies score grade C+. `RULESET_VERSION` was
+  bumped to `rules-2025-06-precision-v2` to automatically flush stale cache entries.
 - **Provenance**: snapshots/history carry `engine`, `model_used` (LLM runs) and `cached` — clean, auditable
   metadata with no Gemini 3.x sampling kwargs involved anywhere.
 
@@ -161,6 +180,7 @@ Apply migrations (optional for fresh databases — the app provisions the schema
 ```bash
 psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/001_init.sql
 psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/002_engine_and_cache.sql
+psql "postgresql://subtrap:subtrap@localhost:5432/subtrap" -f scripts/migrations/003_full_input_text.sql
 ```
 
 Configure and test:
@@ -265,10 +285,16 @@ Full contract with request/response shapes, error codes, the SSE event list and 
 pytest -q
 # Windows, restricted temp dir:
 .\.venv\Scripts\python.exe -m pytest --tb=line --basetemp=.pytest_tmp
+# Just the v2.2 regression tests:
+.\.venv\Scripts\python.exe -m pytest tests/test_regression.py -v --tb=short --basetemp=.pytest_tmp
 ```
+
+For a complete test-suite guide including targeted regression commands and a manual UI smoke-test
+checklist see **[docs/TESTING.md](docs/TESTING.md)**.
 
 | File | Covers |
 |---|---|
+| `tests/test_regression.py` | **v2.2 regression suite**: scoring variation (TRANSPARENT_POLICY_TEXT scores grade A, HIGH_FRICTION_TERMS_TEXT scores C+), cache-key isolation by engine/text/ruleset version, full_input_text round-trip persistence, thread_id-keyed score isolation, engine label propagation, UI smoke-test helpers (static JSX source checks for New Audit reset, history restoration, collapsible sidebar ARIA attributes) |
 | `tests/test_verifier_and_graph.py` | Quote grounding/repair snapping, friction score, HTML signal extraction, engine routing, graph transitions, HITL pause/resume (documents in `tests/fixtures.py`) |
 | `tests/test_reliability.py` | Repair cap and unconditional execution, repaired / dropped / unresolved bookkeeping, single-model retry/backoff, no sampling params |
 | `tests/test_llm_resilience.py` | 503/504/429 retry + backoff, fail-fast on 400/401/403, hard timeouts, circuit breaker, input budgeting, provenance-only SSE payloads (no runtime debug fields), exhaustion surfaces retryable errors with **no fallback** |
@@ -287,16 +313,18 @@ subtrap-auditor/
 ├── backend/
 │   ├── main.py                    # FastAPI: auth, engines, audits, history, settings, SSE + WS, cache-aware runner
 │   ├── auth.py                    # bcrypt + JWT (HS256) + get_current_user dependency
-│   ├── db.py                      # SQLAlchemy models: users, audits, audit_cache, app_settings
-│   ├── store.py                   # Audit persistence, history queries, cache get/put, Gemini toggle
+│   ├── db.py                      # SQLAlchemy models: users, audits (+ full_input_text), audit_cache, app_settings
+│   ├── store.py                   # Audit persistence (stores full_input_text), history queries, cache get/put, Gemini toggle
 │   ├── hub.py                     # In-process pub/sub hub powering SSE + WebSocket
 │   ├── llm.py                     # Retry/backoff client for the configured Gemini model only
-│   └── schemas.py                 # Pydantic request/response models (provenance, no runtime debug)
-├── frontend/                      # Vite + React + Tailwind (auth page, sidebar shell, engine selector)
-├── scripts/migrations/            # 001_init.sql · 002_engine_and_cache.sql (PostgreSQL DDL)
-├── src/                           # core engine: state, parser, verifier (canonical/repair), graph (engines)
-├── tests/                         # offline engine + API + auth/history/WS tests (fixtures.py)
-└── docs/API.md                    # HTTP + WebSocket contract
+│   └── schemas.py                 # Pydantic request/response models (AuditSnapshot + AuditHistoryItem with full_input_text)
+├── frontend/                      # Vite + React + Tailwind (auth page, collapsible sidebar, engine selector)
+├── scripts/migrations/            # 001_init.sql · 002_engine_and_cache.sql · 003_full_input_text.sql
+├── src/                           # core engine: state, parser, verifier (canonical/repair), graph (engines, precision rules)
+├── tests/                         # offline engine + API + auth/history/WS + regression tests (fixtures.py)
+└── docs/
+    ├── API.md                     # HTTP + WebSocket contract (updated with full_input_text, v2.2 precision scoring)
+    └── TESTING.md                 # Test suite guide, commands, v2.2 regression breakdown, manual smoke-test checklist
 ```
 
 ## Limitations

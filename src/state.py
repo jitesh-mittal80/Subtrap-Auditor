@@ -20,8 +20,8 @@ ENGINES: tuple[str, ...] = (ENGINE_PYTHON, ENGINE_LLM)
 
 # Determinism / cache invalidation versions. Bump when the rule set or the
 # serialized report schema changes so cached results are recomputed.
-RULESET_VERSION = "rules-2025-02-deterministic-v1"
-SCHEMA_VERSION = "audit-snapshot-v2"
+RULESET_VERSION = "rules-2025-06-precision-v2"   # bumped: tightened text-rule regexes for precision
+SCHEMA_VERSION = "audit-snapshot-v3"              # bumped: full_input_text field added to snapshots
 
 DarkPatternCategory = Literal[
     "Roach Motel",
@@ -186,3 +186,5 @@ class AuditState(TypedDict, total=False):
     drafted_notice: dict[str, Any]
     # observability
     trace: Annotated[list[dict[str, Any]], operator.add]
+    # persistence: full raw input text stored per run so history can restore it
+    full_input_text: str

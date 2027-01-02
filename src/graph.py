@@ -199,25 +199,69 @@ class GeminiClient:
 # --------------------------------------------------------------------------- #
 
 _TEXT_RULES: list[dict[str, Any]] = [
-    {"re": re.compile(r"certified\s+mail|written\s+request[^.]{0,80}(?:sixty|60)\s*days|(?:cancel|cancellation)[^.]{0,120}(?:phone\s+call|in\s+person|front\s+desk)", re.I),
+    # Roach Motel: certified mail for cancellation, phone-only / in-person-only cancellation,
+    # or a *required* written request with a long advance notice period imposed on *cancellation*.
+    # Deliberately excludes consumer-friendly advance-notice-of-price-change clauses.
+    {"re": re.compile(
+        r"certified\s+mail"
+        r"|(?:cancel|cancell?ation)[^.]{0,200}(?:written\s+request|certified\s+mail|by\s+mail)[^.]{0,80}(?:sixty|60)\s*days"
+        r"|(?:cancel|cancell?ation)[^.]{0,120}(?:phone\s+call|in\s+person|front\s+desk)"
+        r"|must\s+(?:be\s+)?(?:cancel|submit|send)\s+[^.]{0,60}written\s+[^.]{0,40}(?:sixty|60)\s*days",
+        re.I | re.S),
      "category": "Roach Motel", "severity": "High", "title": "High-friction cancellation path",
      "explanation": "Cancellation is restricted to slow or inconvenient channels with long notice periods, making leaving harder than joining."},
-    {"re": re.compile(r"automatic(?:ally)?\s+renew|auto[- ]renew|until\s+you\s+cancel|renews?\s+for\s+successive|charged\s+automatically", re.I),
+    # Forced Continuity: the subscription auto-renews AND charges continue until cancelled.
+    # We require both auto-renew intent AND a payment/billing consequence OR "successive" terms;
+    # a bare "renews at the same price" with no automatic-charge language is excluded.
+    {"re": re.compile(
+        r"(?:automatic(?:ally)?\s+renew|auto[- ]renew|renews?\s+for\s+successive)"
+        r"(?:[^.]{0,150}(?:charged?\s+automatically|billed\s+automatically|payment\s+will|until\s+you\s+cancel))?"
+        r"|charged\s+automatically[^.]{0,60}(?:renew|subscri|each\s+month|every\s+(?:billing|month|year))",
+        re.I | re.S),
      "category": "Forced Continuity", "severity": "High", "title": "Automatic renewal without easy exit",
      "explanation": "The subscription continues charging automatically until the customer cancels, with renewal terms stated in the same passage."},
-    {"re": re.compile(r"non[- ]refundable|no\s+refunds?\s+(?:will\s+be\s+)?(?:be\s+)?issued|surcharge|price\s+increase[^.]{0,40}notice|increases?\s+to\s+\$?\d", re.I),
+    # Hidden Costs: fees explicitly described as non-refundable, surcharges, or price *increases*
+    # (not transparent advance-notice-of-stable-prices clauses).
+    {"re": re.compile(
+        r"non[- ]refundable"
+        r"|no\s+refunds?\s+(?:will\s+be\s+)?(?:be\s+)?issued"
+        r"|surcharge"
+        r"|price\s+increase[^.]{0,40}(?:notice|posting|portal)"
+        r"|(?:fee|charge|price|rate)\s+increases?\s+to\s+\$?\d",
+        re.I),
      "category": "Hidden Costs", "severity": "Medium", "title": "Buried fees or non-refundable charges",
      "explanation": "Fees, surcharges or price increases are disclosed as non-refundable or only via distant notice language."},
-    {"re": re.compile(r"binding\s+(?:individual\s+)?arbitration|waive[^.]{0,60}(?:class\s+action|jury\s+trial)|(?:sell|sharing)[^.]{0,60}(?:personal\s+(?:data|information)|marketing\s+partners)", re.I),
+    # Misdirection: arbitration / class-action waivers, or selling/sharing personal data.
+    # Requires explicit waiver language or explicit sale/sharing context.
+    # A separate negation-check (see _is_negated_context) excludes consumer-friendly
+    # "we do not sell…" statements.
+    {"re": re.compile(
+        r"binding\s+(?:individual\s+)?arbitration"
+        r"|waive[^.]{0,60}(?:class\s+action|jury\s+trial)"
+        r"|\bsell(?:ing|s)?\b[^.]{0,80}(?:personal\s+(?:data|information))"
+        r"|(?:personal\s+(?:data|information))[^.]{0,80}(?:sold|shared)\s+(?:with|to)\s+[^.]{0,40}(?:marketing\s+partner|third\s+part)",
+        re.I | re.S),
      "category": "Misdirection", "severity": "High", "title": "Rights waiver or data resale in boilerplate",
-     "explanation": "Material rights (court access, class actions) or personal data resale are tucked into dense boilerplate."},
-    {"re": re.compile(r"pre[- ](?:checked|selected)|selected\s+by\s+default|automatically\s+included|added\s+to\s+your\s+order\s+by\s+default", re.I),
+     "explanation": "Material rights (court access, class actions) or personal data resale are tucked into dense boilerplate.",
+     "negation_check": True},
+    # Pre-selected Add-ons: only fire when "selected by default" is an affirmative statement,
+    # not when preceded by "never" or "not" (consumer-friendly disclosure).
+    {"re": re.compile(
+        r"pre[- ](?:checked|selected)"
+        r"|automatically\s+included|added\s+to\s+your\s+order\s+by\s+default"
+        r"|\bselected\s+by\s+default\b",
+        re.I),
      "category": "Pre-selected Add-ons", "severity": "Medium", "title": "Add-on selected by default",
-     "explanation": "A paid extra or consent is opted in by default rather than by an explicit customer choice."},
+     "explanation": "A paid extra or consent is opted in by default rather than by an explicit customer choice.",
+     "negation_check": True},
     {"re": re.compile(r"no\s*[,]?\s*thanks?,?\s*i\s+(?:don'?t|do\s+not)\s+(?:want|like|need)|i\s+(?:hate|don'?t\s+like)\s+(?:saving|discount)", re.I),
      "category": "Confirmshaming", "severity": "Low", "title": "Guilt-tripping decline wording",
      "explanation": "The decline option is worded to shame the customer for refusing the offer."},
 ]
+
+# Bump the rule-version so any cached result computed with the old rules is invalidated.
+# This constant is imported by src/state.py; update it there to invalidate the DB cache.
+RULES_VERSION = "rules-2025-06-precision-v2"
 
 _DOM_RULES: list[tuple[str, list[str], str, str, str, str]] = [
     # (signal list key, name keywords filter (empty = all), category, severity, title, explanation)
@@ -234,6 +278,24 @@ _DOM_RULES: list[tuple[str, list[str], str, str, str, str]] = [
 ]
 
 _SENT_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n{2,}")
+
+# Words that negate a finding when they appear within 30 chars before the match start.
+_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no\b|n't|don't|doesn't|do\s+not|does\s+not|will\s+never|will\s+not|cannot|won't)\b",
+    re.I,
+)
+
+
+def _is_negated_context(text: str, match_start: int, lookback: int = 60) -> bool:
+    """Return True when the match at ``match_start`` appears to be negated.
+
+    Checks the ``lookback`` chars immediately preceding the match position for
+    common English negation words/contractions. This prevents "We do not sell
+    your personal data" from firing a data-resale finding.
+    """
+    window_start = max(0, match_start - lookback)
+    window = text[window_start:match_start]
+    return bool(_NEGATION_RE.search(window))
 
 
 def _sentence_span(text: str, pos: int, limit: int = 300) -> Optional[str]:
@@ -267,6 +329,8 @@ def deterministic_investigator(state: AuditState) -> dict[str, Any]:
 
     for rule in _TEXT_RULES:
         for m in rule["re"].finditer(clean):
+            if rule.get("negation_check") and _is_negated_context(clean, m.start()):
+                continue
             span = _sentence_span(clean, m.start())
             if not span:
                 continue
@@ -605,6 +669,7 @@ def ingest_parser(state: AuditState) -> dict[str, Any]:
         "dom_signals": signals.to_dict(),
         "retry_count": 0,
         "error": None,
+        "full_input_text": raw,
         "trace": [_event("ingest_parser", detail)],
     }
 

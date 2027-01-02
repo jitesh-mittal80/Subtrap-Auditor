@@ -67,6 +67,9 @@ class AuditRun(Base):
     severity_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONCol, nullable=False, default=dict)
     category_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONCol, nullable=False, default=dict)
     snapshot: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONCol, nullable=True)
+    # full_input_text: the raw audit input text stored per run so history can restore it.
+    # NULL for runs created before this column existed (backwards-compatible).
+    full_input_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow

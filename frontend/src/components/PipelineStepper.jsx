@@ -2,11 +2,11 @@ import React from "react";
 
 const NODES = [
   { id: "ingest_parser", label: "Ingest & parse", engine: "deterministic", blurb: "HTML / text detection, DOM signals" },
-  { id: "audit_planner", label: "Audit planner", engine: "gemini", blurb: "4–6 targeted checks (LLM engine)" },
-  { id: "deterministic_investigator", label: "Rule-based investigator", engine: "deterministic", blurb: "Deterministic rule + DOM findings (Python engine)" },
-  { id: "clause_investigator", label: "Clause investigator", engine: "gemini", blurb: "Structured findings with quotes (LLM engine)" },
+  { id: "audit_planner", label: "Audit planner", engine: "gemini", engines: ["llm"], blurb: "4–6 targeted checks (Gemini)" },
+  { id: "deterministic_investigator", label: "Rule-based investigator", engine: "deterministic", engines: ["python"], blurb: "Deterministic rule + DOM findings (Python)" },
+  { id: "clause_investigator", label: "Clause investigator (Gemini)", engine: "gemini", engines: ["llm"], blurb: "Structured findings with quotes (Gemini)" },
   { id: "quote_verifier", label: "Quote verifier", engine: "deterministic", blurb: "Grounds every quote in the source text" },
-  { id: "citation_repair", label: "Citation normalization & repair", engine: "deterministic", blurb: "Snaps shifted quotes or flags them ungrounded" },
+  { id: "citation_repair", label: "Citation repair (Gemini LLM)", engine: "gemini", blurb: "Gemini LLM relocation of failed quotes" },
   { id: "risk_scorer", label: "Risk scorer", engine: "deterministic", blurb: "Friction Score & grade" },
   { id: "human_approval_gate", label: "Human approval gate", engine: "human", blurb: "Interrupt — you choose what to act on" },
   { id: "action_drafter", label: "Action drafter", engine: "gemini", blurb: "Notice drafted from verified quotes" },
@@ -17,7 +17,25 @@ const ENGINE_STYLE = {
   deterministic: "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
   human: "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300",
 };
-const ENGINE_LABEL = { gemini: "Gemini", deterministic: "Python", human: "Human" };
+const ENGINE_LABEL = { gemini: "Gemini LLM", deterministic: "Python", human: "Human" };
+
+/** Nodes rendered for the selected engine: the rule-based investigator is exclusive to
+ *  `python` runs and the Gemini planner/investigator pair to `llm` runs. */
+function visibleNodes(engine) {
+  return NODES.filter((n) => !n.engines || n.engines.includes(engine)).map((n) => {
+    if (n.id === "citation_repair") {
+      return engine === "python"
+        ? { ...n, label: "Citation repair (Python)", engine: "deterministic", blurb: "Deterministic snapping of shifted quotes" }
+        : n;
+    }
+    if (n.id === "action_drafter") {
+      return engine === "python"
+        ? { ...n, engine: "deterministic", blurb: "Notice assembled deterministically from verified quotes" }
+        : { ...n, engine: "gemini", blurb: "Gemini drafts the notice from verified quotes" };
+    }
+    return n;
+  });
+}
 
 /** Which node is expected to run after `last` (used to show the live spinner). */
 function upcomingNode(last, engine) {
@@ -51,6 +69,7 @@ function Marker({ state, index }) {
 
 /** Live view of each audit stage as its progress event arrives. */
 export default function PipelineStepper({ events, status, engine = "llm", cached = false }) {
+  const nodes = visibleNodes(engine);
   const running = status === "running";
   const last = events[events.length - 1];
   const upcoming = running ? upcomingNode(last, engine) : null;
@@ -73,7 +92,7 @@ export default function PipelineStepper({ events, status, engine = "llm", cached
       </div>
 
       <ol className="space-y-1">
-        {NODES.map((node, i) => {
+        {nodes.map((node, i) => {
           const runs = events.filter((e) => e.node === node.id);
           const latest = runs[runs.length - 1];
           let state = "pending";
@@ -86,7 +105,7 @@ export default function PipelineStepper({ events, status, engine = "llm", cached
             <li key={node.id} className={`flex gap-3 rounded-xl p-2 transition ${state === "active" ? "bg-indigo-50 dark:bg-indigo-950/40" : ""} ${state === "pending" || state === "skipped" ? "opacity-60" : ""}`}>
               <div className="flex flex-col items-center">
                 <Marker state={state} index={i} />
-                {i < NODES.length - 1 && <span className="mt-1 w-px flex-1 bg-slate-200 dark:bg-slate-800" />}
+                {i < nodes.length - 1 && <span className="mt-1 w-px flex-1 bg-slate-200 dark:bg-slate-800" />}
               </div>
               <div className="min-w-0 flex-1 pb-2">
                 <div className="flex flex-wrap items-center gap-2">
